@@ -40,6 +40,11 @@ SFX_GAIN_DB = -14        # effects sit well under the speech
 PUNCH_GAP = 6.0
 PUNCH_PROMINENCE = 0.55
 CAPTION_PRESET = "oneword"
+# The one-word preset's own 70 is a talking-head size: on gameplay a single
+# word covered ~13% of the frame height and hid the game. The house edit uses
+# this instead (PlayResY 288 units, before subtitles' 0.85): a word about 6%
+# of the frame tall, still readable on a phone. ``--caption-size`` overrides.
+CAPTION_SIZE = 36
 
 
 def run(cmd):
@@ -222,8 +227,12 @@ def punch(src, out, w, h, fps, duration, beats, zoom_from=0):
          "-c:a", "copy", out])
 
 
-def captions(src, out, words, duration):
-    p = subs.CAPTION_PRESETS[CAPTION_PRESET]
+def captions(src, out, words, duration, size=None):
+    p = dict(subs.CAPTION_PRESETS[CAPTION_PRESET])
+    size = float(size or CAPTION_SIZE)
+    # The outline keeps the preset's proportion to the text.
+    p["border_width"] = max(2, round(p["border_width"] * size / p["font_size"]))
+    p["font_size"] = size
     ass = os.path.join(os.path.dirname(out), "captions.ass")
     if not subs.generate_ass(
             as_transcript(words), 0.0, duration, ass, max_chars=p["max_chars"],
@@ -281,7 +290,7 @@ def loudnorm(src, out):
 
 
 def full_edit(clip, words, hook_text, out, work, *, cold_open=True, sfx=True,
-              max_seconds=59.5, zoom_from=0):
+              max_seconds=59.5, zoom_from=0, caption_size=None):
     """Style C on one vertical clip without captions or hook: quiet pauses
     trimmed, cold open (when it still fits ``max_seconds``), punch-ins,
     one-word captions, hook, sound effects, -14 LUFS. ``words`` are the clip's
@@ -327,7 +336,7 @@ def full_edit(clip, words, hook_text, out, work, *, cold_open=True, sfx=True,
     report.update(seconds=round(f_dur, 2), punch_ins=f_beats, sfx=len(cues or []))
     report["captions"] = _finish(src, f_words, f_dur, f_beats, w, h, fps, hook_text,
                                  os.path.join(work, "edit"), out, sfx=cues,
-                                 zoom_from=zoom_from)
+                                 zoom_from=zoom_from, caption_size=caption_size)
     report["words"] = f_words
     return report
 
@@ -354,12 +363,12 @@ def build(clip, hook_text, out_dir, published=None):
 
 
 def _finish(src, words, duration, beats, w, h, fps, hook_text, stem, out, sfx,
-            zoom_from=0):
+            zoom_from=0, caption_size=None):
     """Punch, caption, hook, then effects or loudness. Returns the .ass burned."""
     punched = stem + "_punch.mp4"
     punch(src, punched, w, h, fps, duration, beats, zoom_from=zoom_from)
     captioned = stem + "_caps.mp4"
-    ass = captions(punched, captioned, words, duration)
+    ass = captions(punched, captioned, words, duration, size=caption_size)
     hooked = stem + "_hook.mp4"
     if hook_text:
         hook(captioned, hooked, hook_text)

@@ -314,7 +314,7 @@ class _LazyLatin:
 
 
 def edit_stage(out_dir, style="full", editor=None, say=None, template="facecam",
-               framer=None, latin=None):
+               framer=None, latin=None, caption_size=None):
     """The house edit on every rendered short (see the module docstring).
     ``editor`` is shorts_variants.full_edit, ``framer`` facecam_template.frame
     (tests pass fakes). ``template="facecam"``: a clip whose source stretch has
@@ -333,8 +333,9 @@ def edit_stage(out_dir, style="full", editor=None, say=None, template="facecam",
     if style == "none":
         return record
     if editor is None:
+        import functools
         import shorts_variants
-        editor = shorts_variants.full_edit
+        editor = functools.partial(shorts_variants.full_edit, caption_size=caption_size)
     metadata, title, _ = load_job(out_dir)
     words = verify_shorts.transcript_words(metadata.get("transcript") or {})
     source = None
@@ -668,6 +669,9 @@ def main(argv=None):
     p.add_argument("--template", choices=("facecam", "none"), default="facecam",
                    help="edit stage: streamer webcam on top, gameplay below, where the "
                         "source has a webcam (facecam), or main.py's framing (none)")
+    p.add_argument("--caption-size", type=float, default=None,
+                   help="edit: caption font size (default shorts_variants.CAPTION_SIZE, "
+                        "sized to leave gameplay visible)")
     p.add_argument("--max-seconds", type=float, default=60.0)
     p.add_argument("--min-seconds", type=float, default=5.0)
     args = p.parse_args(argv)
@@ -708,7 +712,8 @@ def main(argv=None):
                     failed.append(stage)
             elif stage == "edit":
                 if edit_stage(out_dir, args.edit, template=args.template,
-                              latin=None if args.script == "latin" else False)["errors"]:
+                              latin=None if args.script == "latin" else False,
+                              caption_size=args.caption_size)["errors"]:
                     failed.append(stage)
             elif stage == "verify":
                 data = verify_stage(out_dir, args.max_seconds, args.min_seconds)

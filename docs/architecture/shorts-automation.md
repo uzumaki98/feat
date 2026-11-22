@@ -24,7 +24,9 @@ Stages, each re-runnable on an existing out dir:
   0.15 s each side; loud wordless action (a crash, a scream) is never cut. Then
   a 1.6 s cold open (the loudest window in the back 60%, skipped when it would
   pass 59.5 s), punch-ins on the audio beats (one per 6 s at most), one-word
-  captions (`CAPTION_PRESETS["oneword"]`), the hook, synthetic sound effects
+  captions (`CAPTION_PRESETS["oneword"]` at `shorts_variants.CAPTION_SIZE`, 36, not
+  the preset's 70, so a word stays ~6% of the frame tall and the gameplay
+  shows; `--caption-size` overrides), the hook, synthetic sound effects
   (ffmpeg noise/sine, no third-party audio) and -14 LUFS. Output
   `edited_clip_<n>.mp4` + `.ass` + `.words.json`, listed in `edits.json` against
   the render it replaces; `rendered_shorts` uses an edit only while that render
