@@ -37,7 +37,8 @@ COLD_OPEN = 1.6          # seconds of payoff flashed first
 SFX_GAIN_DB = -14        # effects sit well under the speech
 # Livelier than the pipeline's punch-in defaults (one every 18 s): this is a
 # 40-50 s short and a variant meant to be seen.
-PUNCH_GAP = 6.0
+# One every ~3.5 s at most: the visual changes every 3-4 s on the beats.
+PUNCH_GAP = 3.5
 PUNCH_PROMINENCE = 0.55
 CAPTION_PRESET = "oneword"
 # The one-word preset's own 70 is a talking-head size: on gameplay a single
@@ -45,6 +46,10 @@ CAPTION_PRESET = "oneword"
 # this instead (PlayResY 288 units, before subtitles' 0.85): a word about 6%
 # of the frame tall, still readable on a phone. ``--caption-size`` overrides.
 CAPTION_SIZE = 36
+# Shorts covers the bottom ~20% of the frame with the title, channel name and
+# buttons. The house edit's captions sit ~30% up (PlayResY 288 units), clear of
+# that and under the gameplay's centre; the hook stays near the top.
+CAPTION_MARGIN_V = 86
 
 
 def run(cmd):
@@ -80,42 +85,165 @@ QUIET_OF_MEDIAN = 0.5
 QUIET_FLOOR = 0.06
 
 
-def keep_ranges(words, duration, env=None, window=ENV_WINDOW, gap=GAP, pad=PAD):
-    """[(start, end)] of the clip to keep: everything except runs longer than
-    ``gap`` with no word and quiet audio (``env``: per-``window`` loudness,
-    0-1), each cut down to ``pad`` either side. No ``env``: every wordless
-    stretch counts as quiet."""
+# Filler on gameplay is rarely quiet (engine, music, ambience), so silence
+# alone never finds it. A wordless window is DULL when its interest (audio
+# loudness and on-screen motion, each against the clip's own median, averaged)
+# is under DULL_INTEREST; a dull run longer than DULL_GAP is cut down to
+# DULL_PAD either side, the clip's opening and tail cut whole (it starts on
+# movement and ends on the last thing that happens). Dull cuts never take more
+# than MAX_DULL_SHARE of the clip, longest runs first.
+DULL_INTEREST = 0.75
+DULL_GAP = 1.2
+DULL_PAD = 0.2
+MAX_DULL_SHARE = 0.35
+DULL_SMOOTH = 1.0          # seconds the interest is averaged over
+# End on the peak: a moment of smoothed interest >= PEAK_INTEREST is strong;
+# a tail after the last one (+ PEAK_TAIL) longer than PEAK_MIN_TAIL whose mean
+# interest is under TAIL_DULL_MEAN is cut whole.
+PEAK_INTEREST = 1.3
+PEAK_TAIL = 0.5
+PEAK_MIN_TAIL = 1.5
+TAIL_DULL_MEAN = 0.8
+MOTION_W, MOTION_H = 36, 64
+
+
+def motion_profile(path, duration, window=ENV_WINDOW):
+    """Per-``window`` on-screen motion of ``path`` (mean absolute change of a
+    tiny grey frame from the one before), or None when it cannot be read."""
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-vf",
+         f"fps={1.0 / window:g},scale={MOTION_W}:{MOTION_H},format=gray",
+         "-f", "rawvideo", "-"], capture_output=True)
+    if r.returncode != 0:
+        return None
+    a = np.frombuffer(r.stdout, np.uint8)
+    size = MOTION_W * MOTION_H
+    n = a.size // size
+    if n < 2:
+        return None
+    f = a[:n * size].reshape(n, size).astype(np.float32)
+    d = np.abs(np.diff(f, axis=0)).mean(axis=1)
+    return [float(d[0])] + [float(x) for x in d]
+
+
+def _runs(flags):
+    """(i, j) of every run of True in ``flags`` (j exclusive)."""
+    out, i, n = [], 0, len(flags)
+    while i < n:
+        if not flags[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and flags[j]:
+            j += 1
+        out.append((i, j))
+        i = j
+    return out
+
+
+def _span(i, j, n, window, duration, pad):
+    """Seconds cut for the run (i, j): padded inside, whole at either edge."""
+    a, b = i * window, min(duration, j * window)
+    lo = a + (pad if i > 0 else 0.0)
+    hi = b - (pad if j < n else 0.0)
+    return (lo, hi) if hi > lo else None
+
+
+def keep_ranges(words, duration, env=None, window=ENV_WINDOW, gap=GAP, pad=PAD,
+                motion=None, info=None):
+    """[(start, end)] of the clip to keep.
+
+    Cut: runs longer than ``gap`` with no word and quiet audio (``env``:
+    per-``window`` loudness, 0-1; no ``env``: every wordless stretch counts
+    as quiet), each down to ``pad`` either side; with ``motion`` too, DULL
+    runs (see DULL_INTEREST); and from an outro phrase (in the back 60%) to
+    the end. ``info`` (a dict) gets what was cut: ``quiet`` and ``dull``
+    seconds and ``outro_at``."""
+    import clip_selection
     n = max(1, int(round(duration / window)))
-    active = [False] * n
+    spoken = [False] * n
     for w in words:
         for i in range(int(w["start"] / window), min(n, int(w["end"] / window) + 1)):
-            active[i] = True
-    if env is not None and len(env):
-        v = np.asarray(env, dtype=float)
+            spoken[i] = True
+    active = list(spoken)
+    v = np.asarray(env, dtype=float) if env is not None and len(env) else None
+    if v is not None:
         quiet = max(QUIET_FLOOR, float(np.median(v)) * QUIET_OF_MEDIAN)
         for i in range(min(n, len(v))):
             if v[i] >= quiet:
                 active[i] = True
-    cuts, i = [], 0
-    while i < n:
-        if active[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and not active[j]:
-            j += 1
-        a, b = i * window, min(duration, j * window)
-        if b - a > gap:
-            lo = a + (pad if i > 0 else 0.0)
-            hi = b - (pad if j < n else 0.0)
-            if hi > lo:
-                cuts.append((lo, hi))
-        i = j
+    cuts = []
+    for i, j in _runs([not x for x in active]):
+        if (j - i) * window > gap:
+            sp = _span(i, j, n, window, duration, pad)
+            if sp:
+                cuts.append(sp)
+    quiet_s = sum(b - a for a, b in cuts)
+
+    dull_s = 0.0
+    if v is not None and motion is not None and len(motion):
+        m = np.asarray(motion, dtype=float)
+        k = min(n, len(v), len(m))
+        ve = max(float(np.median(v[:k])), 1e-6)
+        me = max(float(np.median(m[:k])), 1e-6)
+        interest = 0.5 * (v[:k] / ve) + 0.5 * (m[:k] / me)
+        # Judged over ~1 s, not per 0.1 s window: one loud or busy frame in a
+        # calm stretch otherwise splits it into runs too short to cut.
+        span = max(1, int(round(DULL_SMOOTH / window)))
+        if k >= span:
+            interest = np.convolve(interest, np.ones(span) / span, mode="same")
+        dull = [i < k and not spoken[i] and bool(interest[i] < DULL_INTEREST)
+                for i in range(n)]
+        cand = []
+        for i, j in _runs(dull):
+            if (j - i) * window > DULL_GAP:
+                sp = _span(i, j, n, window, duration, DULL_PAD)
+                if sp:
+                    cand.append(sp)
+        # End on the peak: after the last strong moment in the back 60% (and
+        # after the last word), a tail that is mostly calm goes whole, from
+        # PEAK_TAIL after that moment. It takes the budget first.
+        tail = None
+        strong = [i for i in range(k) if interest[i] >= PEAK_INTEREST
+                  and i * window >= duration * 0.4]
+        if strong:
+            last_word = max((w["end"] for w in words), default=0.0)
+            t0 = round(max((strong[-1] + 1) * window, last_word) + PEAK_TAIL, 3)
+            i0 = int(t0 / window)
+            if duration - t0 > PEAK_MIN_TAIL and i0 < k \
+                    and float(np.mean(interest[i0:k])) < TAIL_DULL_MEAN:
+                tail = (t0, duration)
+        budget = MAX_DULL_SHARE * duration
+        ordered = sorted(cand, key=lambda c: c[0] - c[1])        # longest first
+        for lo, hi in ([tail] if tail else []) + ordered:
+            extra = (hi - lo) - sum(max(0.0, min(hi, b) - max(lo, a)) for a, b in cuts)
+            if extra <= 0 or dull_s + extra > budget:
+                continue
+            cuts.append((lo, hi))
+            dull_s += extra
+            if (lo, hi) == tail and info is not None:
+                info["ends_on_peak"] = tail[0]
+
+    outro = clip_selection.outro_start(
+        [{"w": w["word"], "s": w["start"], "e": w["end"]} for w in words],
+        after=duration * 0.4)
+    if outro is not None:
+        cuts.append((max(0.0, outro - 0.1), duration))
+    if info is not None:
+        info.update(quiet=round(quiet_s, 2), dull=round(dull_s, 2),
+                    outro_at=None if outro is None else round(outro, 2))
+
+    merged = []
+    for lo, hi in sorted(cuts):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
     ranges, t = [], 0.0
-    for lo, hi in cuts:
+    for lo, hi in merged:
         if lo > t:
             ranges.append((t, lo))
-        t = hi
+        t = max(t, hi)
     if t < duration:
         ranges.append((t, duration))
     out = [(round(x, 3), round(y, 3)) for x, y in ranges if y - x > 0.05]
@@ -130,6 +258,17 @@ def remap(t, ranges):
             return off + (t - a)
         off += b - a
     return None
+
+
+def remap_nearest(t, ranges):
+    """Like ``remap``, but a time inside a cut lands on the next kept frame
+    (the end of the timeline past the last range)."""
+    off = 0.0
+    for a, b in ranges:
+        if t <= b:
+            return off + max(0.0, t - a)
+        off += b - a
+    return off
 
 
 def as_transcript(words):
@@ -237,6 +376,7 @@ def captions(src, out, words, duration, size=None):
     if not subs.generate_ass(
             as_transcript(words), 0.0, duration, ass, max_chars=p["max_chars"],
             max_duration=p["max_duration"], alignment="bottom", fontsize=p["font_size"],
+            margin_v=CAPTION_MARGIN_V,
             font_name=p["font_name"], font_color=p["font_color"],
             border_color="#000000", border_width=p["border_width"],
             highlight_color=p["highlight_color"], effect=p["effect"],
@@ -290,17 +430,24 @@ def loudnorm(src, out):
 
 
 def full_edit(clip, words, hook_text, out, work, *, cold_open=True, sfx=True,
-              max_seconds=59.5, zoom_from=0, caption_size=None):
+              max_seconds=59.5, zoom_from=0, caption_size=None, cold_open_span=None):
     """Style C on one vertical clip without captions or hook: quiet pauses
     trimmed, cold open (when it still fits ``max_seconds``), punch-ins,
     one-word captions, hook, sound effects, -14 LUFS. ``words`` are the clip's
     words in clip seconds. Returns what was done, with ``captions`` (the
-    burned .ass, None without words) and ``words`` on the final timeline."""
+    burned .ass, None without words) and ``words`` on the final timeline.
+
+    ``cold_open_span`` is a hook scene chosen by hand, (start, end) in clip
+    seconds, usually the payoff line read off the transcript: it replaces the
+    ``COLD_OPEN`` flash of the loudest moment, and is shortened from its end
+    when the whole Short would pass ``max_seconds``."""
     os.makedirs(work, exist_ok=True)
     w, h, fps, duration = probe(clip)
     import active_speaker
     env = active_speaker.audio_envelope(clip, 0.0, duration, window_s=ENV_WINDOW)
-    ranges = keep_ranges(words, duration, env)
+    motion = motion_profile(clip, duration)
+    cut_info = {}
+    ranges = keep_ranges(words, duration, env, motion=motion, info=cut_info)
     trimmed = os.path.join(work, "trim.mp4")
     cut(clip, ranges, trimmed, fps)
     t_words = []
@@ -312,11 +459,21 @@ def full_edit(clip, words, hook_text, out, work, *, cold_open=True, sfx=True,
     beats = punch_in.emphasis_times(trimmed, t_dur, min_gap=PUNCH_GAP,
                                     prominence=PUNCH_PROMINENCE)
     report = {"source_seconds": round(duration, 2), "cuts": len(ranges) - 1,
-              "trimmed_seconds": round(duration - t_dur, 2), "cold_open_from": None}
+              "trimmed_seconds": round(duration - t_dur, 2), "cold_open_from": None,
+              "trim": cut_info}
     src, f_words, lead = trimmed, t_words, 0.0
-    if cold_open and t_dur + COLD_OPEN <= max_seconds:
+    span = None
+    if cold_open and cold_open_span:
+        a = remap_nearest(float(cold_open_span[0]), ranges)
+        b = min(remap_nearest(float(cold_open_span[1]), ranges), t_dur,
+                a + max(0.0, max_seconds - t_dur))
+        if b - a >= 0.5:
+            span = (round(a, 3), round(b, 3))
+    elif cold_open and t_dur + COLD_OPEN <= max_seconds:
         p = payoff_time(trimmed, t_dur)
         span = (p, min(t_dur, p + COLD_OPEN))
+    if span:
+        p = span[0]
         lead = span[1] - span[0]
         src = os.path.join(work, "cold.mp4")
         cut(trimmed, [span, (0.0, t_dur)], src, fps)

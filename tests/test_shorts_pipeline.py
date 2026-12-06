@@ -61,6 +61,24 @@ class TestSlugAndEnv:
         assert env["MAX_SOURCE_MINUTES"] == "1.5"
         assert sp.child_env(1, 1, None, 2, base={})["CLIP_WORKERS"] == "2"
 
+    def test_child_env_screens_for_smoking_and_passes_the_url(self):
+        env = sp.child_env(1, 1, base={})
+        assert env["SCREEN_SMOKING"] == "1" and "SOURCE_URL" not in env
+        env = sp.child_env(1, 1, base={"SCREEN_SMOKING": "1"}, screen="none",
+                           url="https://www.twitch.tv/videos/1")
+        assert "SCREEN_SMOKING" not in env
+        assert env["SOURCE_URL"] == "https://www.twitch.tv/videos/1"
+
+    def test_child_env_widens_the_pool_for_top_n(self):
+        env = sp.child_env(160, 5, base={})
+        assert (env["SHORTLIST_MAX"], env["CLIP_TARGET_MIN"], env["CLIP_TARGET_MAX"]) \
+            == ("20", "10", "15")
+        assert sp.child_env(160, 5, base={"SHORTLIST_MAX": "12"})["SHORTLIST_MAX"] == "12"
+        assert env["VIEWER_CANDIDATES"] == "10" and env["SCREEN_GAMEPLAY_ONLY"] == "1"
+        assert "SCREEN_GAMEPLAY_ONLY" not in sp.child_env(1, 1, base={}, screen="none")
+        assert env["SCREEN_COPY"] == "1"
+        assert "SCREEN_COPY" not in sp.child_env(1, 1, base={"SCREEN_COPY": "1"}, screen="none")
+
     def test_default_workers_follow_the_gpu(self):
         assert sp.default_clip_workers(lambda name: "/usr/bin/nvidia-smi") == "1"
         assert sp.default_clip_workers(lambda name: None) == "3"
@@ -145,6 +163,41 @@ class TestRunStage:
             raise OSError("no python")
         state = sp.run_stage("u", str(tmp_path), 5, 1, popen=bad, clock=_clock())
         assert state["exit_code"] == -1
+
+    def test_pick_and_whole_frame(self, tmp_path):
+        prev = tmp_path / "prev"
+        prev.mkdir()
+        (prev / f"{TITLE}_metadata.json").write_text(json.dumps({"candidates": [
+            {"candidate_index": 1, "start": 5, "end": 30, "rank": 1},
+            {"candidate_index": 3, "start": 111, "end": 136, "rank": 3}]}),
+            encoding="utf-8")
+        out = tmp_path / "new"
+        seen = {}
+        sp.run_stage("u", str(out), 15, 3, popen=_fake_popen(["ok"], 0, seen),
+                     clock=_clock(), from_dir=str(prev), pick="3@98-136,1",
+                     frame="whole")
+        env = seen["kw"]["env"]
+        assert env["RENDER_PICK"] == "3@98-136,1" and env["FRAMING"] == "whole"
+        assert env["GENERAL_CONTENT_HEIGHT_RATIO"] == "0.32"
+        copied = json.loads((out / sp.PICKED_FILE).read_text(encoding="utf-8"))
+        assert env["CANDIDATES_FROM"] == os.path.abspath(out / sp.PICKED_FILE)
+        assert [c["candidate_index"] for c in copied["candidates"]] == [1, 3]
+        assert all("rank" not in c for c in copied["candidates"])
+
+    def test_pick_needs_candidates(self, tmp_path):
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        with pytest.raises(ValueError):
+            sp.run_stage("u", str(tmp_path / "new"), 15, 3,
+                         popen=_fake_popen(["ok"], 0, {}), clock=_clock(),
+                         from_dir=str(empty), pick="1")
+
+    def test_default_run_sets_no_pick_env(self, tmp_path):
+        seen = {}
+        sp.run_stage("u", str(tmp_path), 15, 3, popen=_fake_popen(["ok"], 0, seen),
+                     clock=_clock())
+        env = seen["kw"]["env"]
+        assert "RENDER_PICK" not in env and "FRAMING" not in env
 
 
 class TestVerifyStage:
@@ -416,7 +469,123 @@ class TestEdit:
                       say=lambda *_: None)
         assert calls[-1]["kw"] == {}
 
-    def test_template_only_for_a_youtube_stream(self, job):
+    def _game_only(self, job):
+        meta = json.loads((job / f"{TITLE}_metadata.json").read_text())
+        meta["shorts"][0]["screen"] = {"flagged": True, "seen": True, "talk": False,
+                                       "gameplay_only": True}
+        (job / f"{TITLE}_metadata.json").write_text(json.dumps(meta))
+        (job / "My_Talk.mp4").write_bytes(b"source")
+
+    @staticmethod
+    def _gframer(fail=False):
+        def framer(source, start, end, work):
+            if fail:
+                return None
+            os.makedirs(work, exist_ok=True)
+            p = os.path.join(work, "gameplay.mp4")
+            with open(p, "wb") as f:
+                f.write(b"game")
+            return p, 0
+        return framer
+
+    def test_gameplay_only_short_is_reframed_and_rechecked(self, job):
+        self._game_only(job)
+        calls, checked = [], []
+
+        def checker(path):
+            checked.append(os.path.basename(path))
+            return {"seen": False}
+        rec = sp.edit_stage(str(job), editor=self._editor(calls), say=lambda *_: None,
+                            gameplay_framer=self._gframer(), checker=checker)
+        assert calls[0]["clip"] == "gameplay.mp4" and calls[0]["kw"] == {"zoom_from": 0}
+        assert rec["shorts"]["0"]["layout"] == "gameplay" and checked == ["edited_clip_1.mp4"]
+
+    def test_gameplay_only_short_is_dropped_never_shipped_with_the_webcam(self, job):
+        self._game_only(job)
+        for framer, checker in ((self._gframer(fail=True), lambda p: {"seen": False}),
+                                (self._gframer(), lambda p: {"seen": True}),
+                                (self._gframer(), lambda p: (_ for _ in ()).throw(OSError()))):
+            rec = sp.edit_stage(str(job), editor=self._editor([]), say=lambda *_: None,
+                                gameplay_framer=framer, checker=checker)
+            assert rec["shorts"]["0"].get("excluded") and rec["errors"] == []
+            meta, title, _ = sp.load_job(str(job))
+            ranks = [i["rank"] for i in sp.rendered_shorts(str(job), meta, title)]
+            assert 1 not in ranks and ranks == [2, 3]    # the others still ship
+
+    def test_action_clip_with_a_quiet_streamer_is_framed_gameplay_first(self, job):
+        (job / f"{TITLE}_clip_1.mp4").write_bytes(b"clean one")
+        (job / "My_Talk.mp4").write_bytes(b"source")
+        self._run(job)
+        meta = json.loads((job / f"{TITLE}_metadata.json").read_text())
+        meta["shorts"][0].update({"streamer": {"reaction": 0.2}, "action_pct": 96.0})
+        meta["shorts"][1].update({"streamer": {"reaction": 0.7}, "action_pct": 96.0})
+        (job / f"{TITLE}_metadata.json").write_text(json.dumps(meta))
+        templ = []
+
+        def framer(source, start, end, work):
+            templ.append(start)
+            return None
+        calls = []
+        rec = sp.edit_stage(str(job), editor=self._editor(calls), framer=framer,
+                            gameplay_framer=self._gframer(), say=lambda *_: None)
+        assert calls[0]["clip"] == "gameplay.mp4"
+        assert rec["shorts"]["0"]["layout"] == "gameplay"
+        assert rec["shorts"]["0"]["gameplay_first"] is True
+        assert templ == [10.0]            # the reacting one still tries the template
+        assert "gameplay_first" not in rec["shorts"]["1"]
+
+    def test_gameplay_first_falls_back_to_the_template(self, job):
+        (job / f"{TITLE}_clip_1.mp4").write_bytes(b"clean one")
+        (job / "My_Talk.mp4").write_bytes(b"source")
+        self._run(job)
+        meta = json.loads((job / f"{TITLE}_metadata.json").read_text())
+        meta["shorts"][0].update({"streamer": {"reaction": 0.1}, "action_pct": 90})
+        (job / f"{TITLE}_metadata.json").write_text(json.dumps(meta))
+        templ = []
+
+        def framer(source, start, end, work):
+            templ.append(start)
+            return None
+        sp.edit_stage(str(job), editor=self._editor([]), framer=framer,
+                      gameplay_framer=self._gframer(fail=True), say=lambda *_: None)
+        assert templ == [100.0, 10.0]
+
+    def test_stream_vision_clip_without_a_webcam_falls_back_to_gameplay(self, job):
+        (job / f"{TITLE}_clip_1.mp4").write_bytes(b"clean one")
+        (job / "My_Talk.mp4").write_bytes(b"source")
+        self._run(job)
+        meta = json.loads((job / f"{TITLE}_metadata.json").read_text())
+        meta["shorts"][0].update({"streamer": {"reaction": 0.6}, "action_pct": 96.5})
+        (job / f"{TITLE}_metadata.json").write_text(json.dumps(meta))
+        calls = []
+        rec = sp.edit_stage(str(job), editor=self._editor(calls), framer=lambda *a: None,
+                            gameplay_framer=self._gframer(), say=lambda *_: None)
+        assert rec["shorts"]["0"]["layout"] == "gameplay"
+        assert "gameplay_first" not in rec["shorts"]["0"]
+        assert rec["shorts"]["1"]["layout"] == "main"     # not a stream-vision clip
+
+    def test_gameplay_first_rule(self):
+        assert sp.gameplay_first({"streamer": {"reaction": 0.39}, "action_pct": 75})
+        assert not sp.gameplay_first({"streamer": {"reaction": 0.4}, "action_pct": 99})
+        assert not sp.gameplay_first({"streamer": {"reaction": 0.1}, "action_pct": 74.9})
+        assert not sp.gameplay_first({"streamer": {"reaction": 0.1}})
+        assert not sp.gameplay_first({"action_pct": 99})
+        assert not sp.gameplay_first(None)
+
+    def test_mask_captions_burns_crude_words_masked(self, job):
+        meta = json.loads((job / f"{TITLE}_metadata.json").read_text())
+        s0 = meta["shorts"][1]          # the short whose base clip is on disk
+        meta["transcript"] = {"segments": [{"words": [
+            {"word": "what", "start": s0["start"] + 0.1, "end": s0["start"] + 0.4},
+            {"word": "fucking", "start": s0["start"] + 0.4, "end": s0["start"] + 0.9}]}]}
+        (job / f"{TITLE}_metadata.json").write_text(json.dumps(meta))
+        for mask, want in ((True, ["what", "f******"]), (False, ["what", "fucking"])):
+            calls = []
+            sp.edit_stage(str(job), editor=self._editor(calls), say=lambda *_: None,
+                          latin=False, mask_captions=mask)
+            assert [[w["word"] for w in c["words"]] for c in calls if c["words"]] == [want]
+
+    def test_template_only_for_a_youtube_or_twitch_stream(self, job):
         (job / f"{TITLE}_clip_1.mp4").write_bytes(b"clean one")
         (job / "My_Talk.mp4").write_bytes(b"source")
         asked = []
@@ -433,8 +602,10 @@ class TestEdit:
         assert run_edit() is False                       # no run.json: unknown source
         self._run(job, stream=False)
         assert run_edit() is False                       # a YouTube video, not a stream
-        self._run(job, url="https://www.twitch.tv/videos/123", stream=True)
-        assert run_edit() is False                       # a stream, not on YouTube
+        self._run(job, url="https://kick.com/video/abc", stream=True)
+        assert run_edit() is False                       # a stream, not YouTube/Twitch
+        self._run(job, url="https://www.twitch.tv/videos/123", stream=False)
+        assert run_edit() is False                       # Twitch, no live status seen
         self._run(job, stream=True)
         assert run_edit() is True                        # stream_batch's chunks
         self._run(job, url="https://youtu.be/dQw4w9WgXcQ", stream=False)
@@ -442,6 +613,8 @@ class TestEdit:
         meta["source_live_status"] = "was_live"
         (job / f"{TITLE}_metadata.json").write_text(json.dumps(meta))
         assert run_edit() is True                        # a URL run of a stream VOD
+        self._run(job, url="https://www.twitch.tv/videos/123", stream=False)
+        assert run_edit() is True                        # a Twitch past broadcast
 
 
 class TestLatinScript:

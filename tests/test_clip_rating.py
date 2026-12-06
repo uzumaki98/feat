@@ -280,3 +280,17 @@ def test_sample_frames_even_and_bounded(video):
     assert len(frames) == 3
     assert all(f[:2] == b"\xff\xd8" for f in frames)
     assert clip_rating.sample_frames(video, 2.0, 8.0, 0) == []
+
+
+
+def test_viewer_views_lift_a_moment_viewers_loved(monkeypatch):
+    shorts = [{"rating": {"overall": 44.5}},
+              {"rating": {"overall": 30.5}, "viewer_views": 1403},
+              {"rating": {"overall": 39.0}, "viewer_views": 1898},
+              {"rating": {"overall": 60.0}, "viewer_views": 3}]
+    assert clip_rating.select_top(shorts, 4) == [2, 1, 3, 0]
+    assert clip_rating.rank_value(shorts[2], 1898) == 79.0
+    assert clip_rating.rank_value(shorts[0], 1898) == 44.5      # no viewers: the rating
+    monkeypatch.setenv("VIEWER_RANK_WEIGHT", "0")
+    assert clip_rating.select_top(shorts, 4) == [3, 0, 2, 1]     # off: rating only
+    assert clip_rating.select_top([{"rating": {"overall": 5}}], 1) == [0]

@@ -196,10 +196,22 @@ def normalize_youtube_copy(clip: dict) -> dict:
 
 
 VISUAL_PROMPT_TEMPLATE = """
-You are a senior short-form video editor. This video has NO speech/audio — judge
-it purely by what you SEE. Watch the whole thing and pick the {min_clips}–{max_clips} MOST engaging
+You are a senior short-form video editor. This video has little or no usable
+speech — judge it by what you SEE (and the game sound you hear: crashes,
+explosions, screams). Watch the whole thing and pick the {min_clips}–{max_clips} MOST engaging
 visual moments for TikTok / Reels / Shorts (action, reveals, transformations,
 striking or funny shots, satisfying payoffs, dramatic movement).
+
+STORY RULES:
+- Each clip is ONE self-contained micro-story a cold viewer understands with
+  no other context: a quick setup, escalation, then the payoff (the crash,
+  the fail, the twist).
+- Open ON MOVEMENT: the first frame already has something happening. Never
+  open on a character standing still, a menu, a loading screen or calm driving.
+- End ON THE PAYOFF: the clip ends within about a second after the peak
+  moment lands, never trailing into calm aftermath, a menu or an outro.
+- Skip intros, outros, "subscribe" or "next video" talk, and stretches where
+  nothing happens.
 
 TIME CONTRACT — STRICT:
 - Timestamps in ABSOLUTE SECONDS from the start (usable with ffmpeg -ss/-to).
@@ -219,6 +231,56 @@ YouTube Shorts copy, also in {language}:
   Max ~300 characters.
 - `youtube_hashtags`: the same 3-5 topical hashtags plus "#Shorts", each
   starting with "#" and with no spaces inside a tag.
+"""
+
+
+# A stretch of a gaming livestream, watched (STREAM_VISION=1): the text
+# passes picked the game's scripted dialogue, because it reads best, so on a
+# stream the clips are picked by watching the stretches the text shortlisted.
+# Same placeholders and response as VISUAL_PROMPT_TEMPLATE; the streamer's
+# own lines (webcam mouth activity, streamer_signals) are appended per stretch.
+STREAM_VISUAL_PROMPT_TEMPLATE = """
+You are a senior short-form editor for a gaming channel. This video is ONE
+stretch of a recorded livestream: gameplay with the streamer's webcam overlay.
+Watch all of it (and listen) and pick the {min_clips}–{max_clips} best moments
+for YouTube Shorts / TikTok / Reels, or fewer if nothing here is worth it.
+
+WHAT MAKES A GOOD CLIP:
+- Live gameplay where something HAPPENS: a chase, a fight, a crash, a fail, a
+  clutch play, a near miss, a funny glitch or physics, a surprising outcome.
+- The streamer's own big reaction to what just happened on screen (laughing,
+  shouting, a great line about it), ideally together with the action.
+
+NEVER PICK:
+- Scripted cutscenes (no HUD, cinematic camera, characters acting out a
+  scene), even when the dialogue is dramatic: that is the game's content,
+  not the stream's.
+- Menus, maps, loading screens, calm walking or driving where nothing happens,
+  the streamer talking to chat about something unrelated to the screen.
+
+STORY RULES:
+- ONE self-contained micro-story a cold viewer gets with no context: a quick
+  setup, escalation, then the payoff (the crash, the kill, the fail, the
+  reaction).
+- Open ON MOVEMENT: the first frame already has action. End within about a
+  second after the payoff lands.
+
+TIME CONTRACT — STRICT:
+- Timestamps in ABSOLUTE SECONDS from the start of THIS video (usable with
+  ffmpeg -ss/-to). Only numbers with up to 3 decimals.
+- 0 <= start < end <= {video_duration}.
+- Each clip {min_secs:g} to {max_secs:g} seconds long.
+- Cut on visual scene changes, never mid-motion.
+
+COPY, in {language}:
+- `viral_hook_text`: 3-5 words naming what HAPPENS ON SCREEN (the action or
+  the reaction), never the plot of a cutscene and never something that does
+  not happen.
+- A TikTok and an Instagram description, and a YouTube title ≤ 45 chars.
+- `video_description_for_youtube_short`: 1-2 sentences teasing the payoff,
+  then 2 topical hashtags and #Shorts. `youtube_hashtags`: those tags plus
+  "#Shorts".
+Order clips best to worst by how likely they are to stop a viewer scrolling.
 """
 
 
@@ -438,7 +500,10 @@ CLIP RULES:
 - Stay within the candidate window boundaries.
 - THE 2-SECOND RULE: the clip MUST open on its strongest moment. If the first
   2 seconds would not stop a cold viewer from scrolling, move the start or skip the clip.
-- Start slightly before the hook and end slightly after the payoff when possible.
+- Start slightly before the hook and end within about a second after the
+  payoff lands: never trail into calm aftermath, small talk or an outro.
+- Open at the start of a sentence or on an action beat, never mid-sentence
+  and never on "but", "and", "so" or "because".
 - When a window has `viewer_moments` ([start, end] stretches the stream's
   viewers clipped), the best clip of that window should cover the strongest
   of them, opening a few seconds before it so the moment has its setup.

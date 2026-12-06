@@ -94,3 +94,26 @@ def test_best_stretch_stays_inside_the_vod_and_needs_a_signal():
     assert e == 6 * 3600 and s == e - 1800
     assert ts.best_stretch([], 6 * 3600, 1800) is None
     assert ts.best_stretch(clips, 1200, 1800) is None   # VOD fits whole
+
+
+
+def test_uncovered_hot_windows_skips_what_a_clip_already_covers():
+    import twitch_signals as ts
+    heat = {"w1": {"clips": 3, "views": 900, "spans": [[100, 130]]},
+            "w2": {"clips": 1, "views": 500, "spans": [[400, 430]]},
+            "w3": {"clips": 2, "views": 300, "spans": [[700, 720]]}}
+    by_id = {k: {"id": k} for k in heat}
+    shorts = [{"start": 110, "end": 140}]
+    assert [w["id"] for w in ts.uncovered_hot_windows(heat, by_id, shorts, 5)] == ["w2", "w3"]
+    assert [w["id"] for w in ts.uncovered_hot_windows(heat, by_id, [], 1)] == ["w1"]
+
+
+
+def test_views_in_counts_clips_mostly_inside_the_moment():
+    import twitch_signals as ts
+    clips = [{"start": 100, "end": 130, "views": 900},
+             {"start": 125, "end": 155, "views": 50},     # 5 of 30 s inside: not counted
+             {"start": 400, "end": 430, "views": 7}]
+    assert ts.views_in(95, 130, clips) == 900
+    assert ts.views_in(100, 150, clips) == 950
+    assert ts.views_in(0, 50, clips) == 0 and ts.views_in(0, 50, []) == 0

@@ -40,3 +40,12 @@ def test_remap_follows_the_cuts():
     assert round(sv.remap(1.0, ranges), 3) == 0.15
     assert round(sv.remap(4.0, ranges), 3) == 1.35
     assert sv.remap(3.0, ranges) is None  # inside a cut
+
+
+def test_remap_nearest_lands_a_cut_time_on_the_next_kept_frame():
+    # A hand-picked hook scene may start in a trimmed pause: it must still map.
+    ranges = [(0.85, 2.05), (3.85, 4.85)]
+    assert round(sv.remap_nearest(1.0, ranges), 3) == 0.15
+    assert round(sv.remap_nearest(3.0, ranges), 3) == 1.2   # cut -> start of next range
+    assert round(sv.remap_nearest(0.2, ranges), 3) == 0.0   # before the first range
+    assert round(sv.remap_nearest(9.0, ranges), 3) == 2.2   # past the end

@@ -32,10 +32,15 @@ import layout_picker
 import llm_backend
 import yt_account
 import twitch_signals
+import streamer_signals
+import action_scan
+import candidate_pick
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
                             score_batches, shortlist_target,
                             snap_clip_to_words, trim_to_best,
+                            clean_boundaries_enabled, clean_bounds, MIN_CLEAN_SECONDS,
+                            fit_band, stretches_around,
                             vision_segments)
 from ffmpeg_utils import (video_encode_args, audio_encode_args, cut_clip, QUALITY,
                           QUALITY_FAST, METADATA_SCRUB)
@@ -2249,7 +2254,7 @@ def score_batch_size():
     return 3 if llm_backend.active() else 8
 
 
-def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
+def get_viral_clips(transcript_result, video_duration, viewer_clips=None, video_path=None):
     """Two-pass clip selection: score transcript windows, then detail the best.
 
     Windowing gives even coverage on long videos (a single call over the whole
@@ -2260,6 +2265,11 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
     ``viewer_clips`` (``twitch_signals.viewer_clips_for_job``): stretches the
     stream's own viewers clipped. They are shown to both passes on the windows
     that hold them, and the hottest windows are guaranteed a shortlist slot.
+
+    ``video_path`` with STREAMER_REACTION=1 (streamer_signals): the best
+    windows by text are measured for the streamer's mouth movement in the
+    webcam and reranked by it before the shortlist is cut, so scripted game
+    dialogue the streamer sat through silently stops outranking his reactions.
     """
     language = str(transcript_result.get('language') or 'unknown')
     if llm_backend.active():
@@ -2283,6 +2293,13 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
     for segment in transcript_result['segments']:
         for word in segment.get('words', []):
             words.append({'w': word['word'], 's': word['start'], 'e': word['end']})
+
+    # STREAM_ACTION_STRETCHES=n on a stream: the whole-VOD action scan
+    # (action_scan) runs while the windows are scored and measured; its best
+    # n peaks join the stretches the stream vision pass watches.
+    _action_future = None
+    if video_path and stream_vision_enabled() and action_scan.stretches_wanted():
+        _action_future = action_scan.start(video_path, video_duration)
 
     try:
         # Scoring windows must be able to CONTAIN a max-length clip (the detail
@@ -2338,6 +2355,21 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         # more candidates without exploding the detail call.
         scored.sort(key=lambda w: w.get("score", 0), reverse=True)
         by_id = {w["id"]: w for w in windows}
+        if video_path and streamer_signals.enabled():
+            _meter = streamer_signals.meter_for(video_path)
+            _pool = min(len(scored), int(math.ceil(target * streamer_signals.pool_factor())))
+            _pool_windows = [by_id[w["id"]] for w in scored[:_pool] if w.get("id") in by_id]
+            _t0 = time.time()
+            _signals = streamer_signals.score_windows(_meter, _pool_windows, words)
+            if _signals:
+                _before = [w.get("id") for w in scored[:target]]
+                scored = streamer_signals.rerank_windows(scored, by_id, _signals, _pool)
+                _after = [w.get("id") for w in scored[:target]]
+                print(f"   🎥 Streamer reaction measured on {len(_signals)}/{_pool} window(s) "
+                      f"in {time.time() - _t0:.0f}s: {len(set(_after) - set(_before))} "
+                      f"shortlist slot(s) changed.")
+            else:
+                print("   🎥 Streamer reaction: nothing measured; shortlist by text.")
         shortlist = [by_id[w["id"]] for w in scored[:target] if w.get("id") in by_id]
         if not shortlist:
             shortlist = windows[:target]  # scoring returned nothing usable
@@ -2349,6 +2381,52 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
             if added:
                 print(f"   👀 Promoted {len(added)} window(s) viewers clipped: {added}")
         print(f"   Shortlisted {len(shortlist)} window(s) for detail.")
+
+        # STREAM_VISION=1 on a livestream recording: the clips are picked by
+        # watching the shortlisted stretches (get_visual_clips), not by
+        # reading them: the detail pass reads a story game's scripted
+        # dialogue as the best material in the window. The streamer's own
+        # lines (streamer_signals) go with each stretch. Nothing usable
+        # back: the text detail pass below runs as before.
+        if video_path and stream_vision_enabled():
+            _stretches = stretches_around(shortlist, STREAM_VISION_PAD, video_duration)
+            _curve = _action_future.result() if _action_future is not None else None
+            if _curve is not None:
+                _peaks = action_scan.pick_peaks(_curve, action_scan.stretches_wanted(),
+                                                exclude=_stretches)
+                _extra = action_scan.peak_stretches(_peaks, video_duration)
+                print(f"   💥 Action scan: {len(_extra)} stretch(es) the transcript did not "
+                      f"shortlist: " + ", ".join(f"{int(a) // 60}m" for a, _ in _extra))
+                _stretches = sorted(_stretches + _extra)
+            _hints = None
+            if streamer_signals.enabled():
+                _meter = streamer_signals.meter_for(video_path)
+                _meter.measure(_stretches)
+                if _meter.calib or _meter.calibrate():
+                    _hints = [streamer_signals.lines_hint(streamer_signals.speaker_lines(
+                        _meter.seconds, _meter.calib, words, s0, s1)) for s0, s1 in _stretches]
+            _vision = get_visual_clips(video_path, video_duration, language, viewer_clips,
+                                       stretches=_stretches, hints=_hints,
+                                       template=gemini_worker.STREAM_VISUAL_PROMPT_TEMPLATE)
+            if _vision and _vision.get("shorts"):
+                for _s in _vision["shorts"]:
+                    _s["picked_by"] = "stream_vision"
+                    if _curve is not None:
+                        _s["action_pct"] = action_scan.percentile_of(
+                            _curve, _s.get("start") or 0, _s.get("end") or 0)
+                _vc = _vision.get("cost_analysis") or {}
+                _tc = sum(c.get("total_cost", 0) for c in costs)
+                _vision["cost_analysis"] = {
+                    "input_tokens": sum(c.get("input_tokens", 0) for c in costs)
+                                    + (_vc.get("input_tokens") or 0),
+                    "output_tokens": sum(c.get("output_tokens", 0) for c in costs)
+                                     + (_vc.get("output_tokens") or 0),
+                    "total_cost": _tc + (_vc.get("total_cost") or 0),
+                    "model": model_name,
+                }
+                print(f"   🎥 {len(_vision['shorts'])} clip(s) picked by watching the stream.")
+                return _vision
+            print("   🎥 Stream vision gave nothing usable; picking from the transcript.")
 
         # --- Pass 2: detailed clip extraction on the shortlist ---
         min_clips, max_clips = clip_count_targets(len(shortlist))
@@ -2398,6 +2476,27 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
             shorts = trim_to_best(shorts, max_clips)
             print(f"   Kept the {max_clips} best-scoring clip(s) of "
                   f"{max_clips + dropped}.")
+
+        # VIEWER_CANDIDATES=n (the Shorts runner sets it): the n windows the
+        # stream's viewers clipped most that no clip covers yet get one detail
+        # call of their own, one clip each. Rating and screening decide later
+        # whether they make the cut; here they only join the pool.
+        try:
+            _n_viewer = max(0, int(os.environ.get("VIEWER_CANDIDATES") or 0))
+        except ValueError:
+            _n_viewer = 0
+        if heat and _n_viewer:
+            hot = twitch_signals.uncovered_hot_windows(heat, by_id, shorts, _n_viewer)
+            if hot:
+                print(f"   👀 Asking for a clip from each of the {len(hot)} most-clipped "
+                      f"window(s) no clip covers yet.")
+                extra = _run_stage_split(
+                    client, model_name, hot, _detail_prompt_for(len(hot), len(hot)),
+                    gemini_worker.DetailResponse, "shorts", costs, "detail-viewers")
+                for _s in extra:
+                    _s["from_viewers"] = True
+                shorts = shorts + extra
+                print(f"   👀 Added {len(extra)} viewer-favourite clip(s).")
         # Snap each proposed clip onto real word boundaries (+ a bit of silence).
         for s in shorts:
             # Keep the model's raw proposal: it is how boundary accuracy is
@@ -2530,7 +2629,7 @@ VISION_RETRY_WAITS = (10, 30)
 
 
 def _visual_pass(client, model_name, video_path, duration, language,
-                 min_clips, max_clips, min_secs, max_secs, hint=""):
+                 min_clips, max_clips, min_secs, max_secs, hint="", template=None):
     """One vision call over one file. Returns ``(shorts, cost)``; ``shorts``
     are clamped to ``[0, duration]`` of THAT file. Returns ``(None, None)``
     when Gemini could not take the file; raises GeminiBlockedError."""
@@ -2551,7 +2650,7 @@ def _visual_pass(client, model_name, video_path, duration, language,
                 return None, None
             time.sleep(2)
 
-        prompt = gemini_worker.VISUAL_PROMPT_TEMPLATE.format(
+        prompt = (template or gemini_worker.VISUAL_PROMPT_TEMPLATE).format(
             video_duration=duration, language=language,
             min_clips=min_clips, max_clips=max_clips,
             min_secs=min_secs, max_secs=max_secs) + (hint or "")
@@ -2598,10 +2697,35 @@ def _visual_pass(client, model_name, video_path, duration, language,
                 pass
 
 
-def get_visual_clips(video_path, video_duration, language="en", viewer_clips=None):
+STREAM_VISION_PAD = 30.0      # s watched either side of each shortlisted window
+STREAM_VISION_MAX_PER = 2     # clips one stretch may give
+STREAM_VISION_WORKERS = 4     # stretches watched at once
+STREAM_VISION_KEEP = 60       # stream picks handed to the rater, not CLIP_TARGET_MAX
+STREAM_LIVE_STATUSES = ("was_live", "is_live", "post_live")
+
+
+def stream_vision_enabled():
+    """STREAM_VISION=1 (the Shorts runner sets it) on a livestream recording:
+    the runner said so (SOURCE_IS_STREAM=1, --stream) or the download saw a
+    live status."""
+    if os.environ.get("STREAM_VISION", "").strip() != "1":
+        return False
+    return (os.environ.get("SOURCE_IS_STREAM", "").strip() == "1"
+            or SOURCE_FACTS.get("live_status") in STREAM_LIVE_STATUSES)
+
+
+def get_visual_clips(video_path, video_duration, language="en", viewer_clips=None,
+                     stretches=None, hints=None, template=None):
     """Clip a SILENT video by vision: Gemini watches the footage and picks the
     most engaging visual moments (no transcript). Returns the same
     {"shorts", "cost_analysis"} shape as get_viral_clips, or None.
+
+    ``stretches`` (a stream, STREAM_VISION=1, from get_viral_clips): watch
+    only these ``(start, end)`` stretches of the source, up to
+    ``STREAM_VISION_MAX_PER`` clips each, several at once, each with its own
+    ``hints[i]`` appended to ``template``. The text passes picked a story
+    game's scripted dialogue because it reads best; watching the stretches
+    they shortlisted finds the action and the reactions instead.
 
     Gemini always watches a 360p/1 fps proxy (``_vision_proxy``), never the
     source file: a broken capture (unreadable audio, MPEG-TS in MP4) made the
@@ -2610,7 +2734,10 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
     stretch (``vision_segments``), and the picks are merged, de-overlapped
     and cut to the best ``CLIP_TARGET_MAX`` by score: a silent multi-hour
     console capture used to fail at the model."""
-    print("🎥  Silent video — analyzing with Gemini vision (no transcript)...")
+    if stretches:
+        print(f"🎥  Stream — watching {len(stretches)} shortlisted stretch(es) with Gemini vision...")
+    else:
+        print("🎥  Silent video — analyzing with Gemini vision (no transcript)...")
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         if llm_backend.active():
@@ -2634,10 +2761,14 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
     v_max_clips = max(v_min_clips, _env_int("CLIP_TARGET_MAX", 15))
     v_min_secs, v_max_secs = clip_duration_bounds()
 
-    segments = vision_segments(video_duration, VISION_SEGMENT_SECONDS, VISION_MAX_SEGMENTS)
+    segments = (list(stretches) if stretches else
+                vision_segments(video_duration, VISION_SEGMENT_SECONDS, VISION_MAX_SEGMENTS))
     try:
         covered = segments[-1][1]
-        if len(segments) == 1:
+        if stretches:
+            print(f"🎥  Model: {model_name} | "
+                  f"{sum(e - s for s, e in segments) / 60:.0f} min in {len(segments)} stretch(es)")
+        elif len(segments) == 1:
             print(f"🎥  Model: {model_name} | watching a 360p/1 fps proxy of "
                   f"{os.path.basename(video_path)}")
         else:
@@ -2646,39 +2777,60 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
                   + (f" (only the first {covered / 60:.0f} of "
                      f"{video_duration / 60:.0f} min; VISION_MAX_SEGMENTS)"
                      if covered < float(video_duration) - 1 else ""))
-        per_min = max(1, math.ceil(v_min_clips / len(segments)))
+        if stretches:
+            # A stretch may hold nothing worth a Short: "fewer if nothing here".
+            per_min, per_max = 1, STREAM_VISION_MAX_PER
+        else:
+            per_min, per_max = max(1, math.ceil(v_min_clips / len(segments))), v_max_clips
         clean, costs = [], []
         tmp_dir = os.path.join(os.path.dirname(os.path.abspath(video_path)),
                                f".vision_{uuid.uuid4().hex[:8]}")
         os.makedirs(tmp_dir, exist_ok=True)
+
+        def _watch(i):
+            s0, s1 = segments[i]
+            proxy = os.path.join(tmp_dir, f"part{i}.mp4")
+            hint = _viewer_hint(viewer_clips, s0, s1 - s0)
+            if hints and i < len(hints) and hints[i]:
+                hint += hints[i]
+            try:
+                _vision_proxy(video_path, s0, s1, proxy)
+                return _visual_pass(
+                    client, model_name, proxy, round(s1 - s0, 3), language,
+                    per_min, per_max, v_min_secs, v_max_secs,
+                    hint=hint, template=template)
+            finally:
+                if os.path.exists(proxy):
+                    os.remove(proxy)
+
         try:
-            for i, (s0, s1) in enumerate(segments):
-                proxy = os.path.join(tmp_dir, f"part{i}.mp4")
-                try:
-                    _vision_proxy(video_path, s0, s1, proxy)
-                    shorts, cost = _visual_pass(
-                        client, model_name, proxy, round(s1 - s0, 3), language,
-                        per_min, v_max_clips, v_min_secs, v_max_secs,
-                        hint=_viewer_hint(viewer_clips, s0, s1 - s0))
-                except gemini_worker.GeminiBlockedError:
-                    raise
-                except Exception as e:
-                    # One bad stretch must not sink the other hours.
-                    print(f"⚠️ Vision stretch {i + 1}/{len(segments)} failed: {e}")
-                    continue
-                finally:
-                    if os.path.exists(proxy):
-                        os.remove(proxy)
-                costs.append(cost)
-                for sh in shorts or []:
-                    sh["start"] = round(sh["start"] + s0, 3)
-                    sh["end"] = round(min(float(video_duration), sh["end"] + s0), 3)
-                    clean.append(sh)
-                print(f"   stretch {i + 1}/{len(segments)}: {len(shorts or [])} pick(s)")
+            workers = STREAM_VISION_WORKERS if stretches else 1
+            with ThreadPoolExecutor(max_workers=min(workers, len(segments))) as pool:
+                futures = [pool.submit(_watch, i) for i in range(len(segments))]
+                for i, fut in enumerate(futures):
+                    s0, s1 = segments[i]
+                    try:
+                        shorts, cost = fut.result()
+                    except gemini_worker.GeminiBlockedError:
+                        raise
+                    except Exception as e:
+                        # One bad stretch must not sink the other hours.
+                        print(f"⚠️ Vision stretch {i + 1}/{len(segments)} failed: {e}")
+                        continue
+                    costs.append(cost)
+                    for sh in shorts or []:
+                        sh["start"] = round(sh["start"] + s0, 3)
+                        sh["end"] = round(min(float(video_duration), sh["end"] + s0), 3)
+                        clean.append(sh)
+                    print(f"   stretch {i + 1}/{len(segments)}: {len(shorts or [])} pick(s)")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         clean.sort(key=lambda c: c["start"])
-        clean = trim_to_best(dedupe_overlapping(clean), v_max_clips)
+        # A stream's picks all go on to the rater (6 frames each, its gates
+        # and the floor): the vision pass's own score is a poor judge, and
+        # trimming 50 picks to CLIP_TARGET_MAX on it threw away the best.
+        keep = max(v_max_clips, STREAM_VISION_KEEP) if stretches else v_max_clips
+        clean = trim_to_best(dedupe_overlapping(clean), keep)
 
         if not clean:
             print("⚠️ Vision pass returned no usable clips.")
@@ -2784,8 +2936,11 @@ if __name__ == '__main__':
     # without TWITCH_CLIENT_ID). A URL call, so it runs before the download and
     # the early pick below gets it too.
     viewer_clips = []
-    if args.url and not args.skip_analysis and not args.prepare_only:
-        viewer_clips = twitch_signals.viewer_clips_for_job(args.url, 0)
+    # SOURCE_URL: a local copy of a Twitch VOD (the Shorts runner's --input)
+    # still gets its viewers' clips.
+    _signal_url = args.url or os.environ.get("SOURCE_URL", "").strip()
+    if _signal_url and not args.skip_analysis and not args.prepare_only:
+        viewer_clips = twitch_signals.viewer_clips_for_job(_signal_url, 0)
 
     # 1. Get Input Video
     if args.url:
@@ -2816,7 +2971,10 @@ if __name__ == '__main__':
             try:
                 t = transcribe_video(audio_path)
                 early["transcript"] = t
-                if audio_duration and not speech_is_sparse(t, audio_duration):
+                # STREAMER_REACTION=1 picks with the video's webcam, which
+                # is not here yet: the pick waits for the download.
+                if (audio_duration and not speech_is_sparse(t, audio_duration)
+                        and not streamer_signals.enabled()):
                     early["clips"] = get_viral_clips(t, audio_duration,
                                                      viewer_clips=viewer_clips)
             except Exception as e:
@@ -2995,20 +3153,36 @@ if __name__ == '__main__':
 
         # Music-only or wordless footage transcribes to a handful of words.
         # Clip it by what is on screen instead, like a video with no audio.
+        # VISION_KEEP_TRANSCRIPT=1 (the Shorts runner, which also raises
+        # MIN_SPEECH_WORDS_PER_MIN for commentary-light gameplay): the clips
+        # are still picked by vision, but the few words there are stay for
+        # captions and clean boundaries. Off, a sparse transcript is dropped
+        # (music-only sources transcribe to stray words nobody said).
+        sparse_transcript = None
         if transcript is not None and speech_is_sparse(transcript, duration):
             n_words = sum(len((sg.get("text") or "").split()) for sg in transcript["segments"])
             print(f"🔇 Only {n_words} word(s) of speech in {duration:.0f}s — "
                   f"switching to visual analysis.")
+            if os.environ.get("VISION_KEEP_TRANSCRIPT", "").strip() == "1":
+                sparse_transcript = transcript
             transcript = None
 
         # 4. Gemini Analysis (transcript-driven, or vision for silent videos)
         early_clips = (early_state or {}).get("clips") if early_state else None
-        if (transcript is not None and early_clips
+        # CANDIDATES_FROM + RENDER_PICK (shorts_pipeline --from/--pick): an
+        # earlier run's candidates, rendered as chosen; no picking, no rating.
+        _picked = candidate_pick.from_env(duration)
+        if _picked:
+            print(f"📌 Re-rendering {len(_picked[1])} chosen candidate(s) of an earlier run: "
+                  + ", ".join(f"#{_picked[0][k]['candidate_index']}" for k in _picked[1]))
+            clips_data = {"shorts": _picked[0]}
+        elif (transcript is not None and early_clips
                 and transcript is early_state["transcript"]):
             print("♻️ Using the clips Gemini picked while the video downloaded.")
             clips_data = early_clips
         elif transcript is not None:
-            clips_data = get_viral_clips(transcript, duration, viewer_clips=viewer_clips)
+            clips_data = get_viral_clips(transcript, duration, viewer_clips=viewer_clips,
+                                         video_path=input_video)
         else:
             clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips)
 
@@ -3023,7 +3197,34 @@ if __name__ == '__main__':
 
             # Save metadata. Silent videos have no transcript → no subtitles,
             # which is correct (there's no speech to caption).
-            clips_data['transcript'] = transcript or {"language": "none", "segments": []}
+            clips_data['transcript'] = (transcript or sparse_transcript
+                                        or {"language": "none", "segments": []})
+
+            # CLEAN_BOUNDARIES=1 (the Shorts runner): no clip opens mid-sentence
+            # or on "but/and/so...", and none carries the long-form outro. A
+            # clip the outro cut under MIN_CLEAN_SECONDS is dropped.
+            # The vision path's picks come back at the model's lengths: held
+            # to the band first, keeping each payoff (``fit_band``).
+            if clean_boundaries_enabled() and not _picked:
+                _cw = [w for sg in clips_data['transcript'].get('segments') or []
+                       for w in (sg.get('words') or [])]
+                _lo, _hi = clip_duration_bounds()
+                _kept = []
+                for _c in clips_data['shorts']:
+                    _fs, _fe = fit_band(_c.get('start', 0), _c.get('end', 0), _lo, _hi,
+                                        duration)
+                    _ns, _ne = clean_bounds(_fs, _fe, _cw, duration, _lo, _hi)
+                    if (_ns, _ne) != (round(float(_c.get('start', 0)), 3),
+                                      round(float(_c.get('end', 0)), 3)):
+                        _c['bounds_before_clean'] = [_c.get('start'), _c.get('end')]
+                        print(f"   ✂️ Clean boundaries: {_c.get('start')}-{_c.get('end')} "
+                              f"-> {_ns}-{_ne}")
+                    _c['start'], _c['end'] = _ns, _ne
+                    if _ne - _ns >= MIN_CLEAN_SECONDS:
+                        _kept.append(_c)
+                    else:
+                        print(f"   ✂️ Dropped a clip the outro cut to {_ne - _ns:.1f}s.")
+                clips_data['shorts'] = _kept
 
             # YouTube Shorts copy is made safe in code (the model is not
             # trusted): title length, description, #Shorts, clean hashtags.
@@ -3039,23 +3240,91 @@ if __name__ == '__main__':
                 _top_n = max(0, int(os.environ.get("RENDER_TOP_N", "0") or 0))
             except ValueError:
                 _top_n = 0
+            if _picked:
+                _top_n = len(_picked[1])
             if _rate or _top_n:
                 import clip_rating
                 _all = clips_data['shorts']
-                for _k, _c in enumerate(_all):
-                    _c['candidate_index'] = _k + 1
-                if _rate:
+                if not _picked:
+                    for _k, _c in enumerate(_all):
+                        _c['candidate_index'] = _k + 1
+                if _rate and not _picked:
                     _rating_costs = clip_rating.rate_candidates(
-                        _all, clips_data['transcript'], input_video)
+                        _all, clips_data['transcript'], input_video,
+                        frames_per_clip=clip_rating.frames_wanted())
                     _rc = _sum_costs(_rating_costs, os.environ.get("RATING_MODEL")
                                      or os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite')
                     if _rc:
                         clips_data['rating_cost_analysis'] = _rc
+                # STREAMER_REACTION=1: each candidate's share of streamer
+                # speech; one the streamer is silent through is capped under
+                # the floor (streamer_signals.gate), like a cutscene is
+                # (clip_rating, CUTSCENE_GATE=1).
+                if streamer_signals.enabled() and not _picked:
+                    _meter = streamer_signals.meter_for(input_video)
+                    _cw = [w for sg in (clips_data['transcript'].get('segments') or [])
+                           for w in (sg.get('words') or [])]
+                    if streamer_signals.score_candidates(_meter, _all, _cw):
+                        clips_data['streamer_signal'] = _meter.describe()
+                        for _c in _all:
+                            if streamer_signals.gate(_c):
+                                print(f"   🎥 #{_c['candidate_index']}: streamer silent "
+                                      f"(reaction {_c['streamer']['reaction']}), capped.")
+                _cut = [c['candidate_index'] for c in _all
+                        if 'cutscene' in ((c.get('rating') or {}).get('gates') or [])]
+                if _cut:
+                    print("   🎬 Mostly cutscene, capped: " + ", ".join(f"#{k}" for k in _cut))
+                # How many views the stream's viewer clips of each moment got:
+                # the ranking adds it to the rating (clip_rating.rank_value).
+                if viewer_clips:
+                    for _c in _all:
+                        _c['viewer_views'] = twitch_signals.views_in(
+                            _c.get('start') or 0, _c.get('end') or 0, viewer_clips)
                 _order = clip_rating.select_top(_all, len(_all))
+                if _picked:
+                    _order = _picked[1] + [k for k in _order if k not in _picked[1]]
+                _top_views = max((float(c.get('viewer_views') or 0) for c in _all), default=0)
                 for _rank, _k in enumerate(_order, 1):
                     _all[_k]['rank'] = _rank
+                    if _top_views:
+                        _all[_k]['rank_score'] = clip_rating.rank_value(_all[_k], _top_views)
                 clips_data['candidates'] = _all
+                # MIN_RENDER_SCORE=n (the Shorts runner sets 50): a rated
+                # candidate under n is never rendered, even when that leaves
+                # fewer than RENDER_TOP_N; the best one is kept so a run never
+                # ends empty. Skipped ones carry ``below_floor``.
+                _floor = None if _picked else clip_rating.render_floor()
+                if _floor:
+                    _order, _below = clip_rating.apply_floor(_all, _order, _floor)
+                    if _below:
+                        print(f"📉 {len(_below)} candidate(s) under the quality floor "
+                              f"({_floor:g}) will not render: "
+                              + ", ".join(f"#{_all[k]['candidate_index']}" for k in _below))
                 if _top_n:
+                    import content_screen
+                    if content_screen.enabled():
+                        # SCREEN_SMOKING=1: a candidate showing someone smoking
+                        # is never rendered; the next clean one takes its place.
+                        _clean, _screen_costs = content_screen.pick_clean(
+                            _all, _order, input_video, _top_n,
+                            transcript=clips_data['transcript'])
+                        _sc = _sum_costs(_screen_costs, os.environ.get("RATING_MODEL")
+                                         or os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite')
+                        if _sc:
+                            clips_data['screen_cost_analysis'] = _sc
+                        _order = _clean       # flagged ones never render
+                    if content_screen.copy_enabled():
+                        # SCREEN_COPY=1: the hook, title and descriptions of
+                        # what renders are rewritten brand-safe first.
+                        _copy_costs = content_screen.clean_all(
+                            _all, _order[:_top_n], transcript=clips_data['transcript'])
+                        for _k in _order[:_top_n]:
+                            gemini_worker.normalize_youtube_copy(_all[_k])
+                            content_screen.house_copy(_all[_k])
+                        _cc = _sum_costs(_copy_costs, os.environ.get("RATING_MODEL")
+                                         or os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite')
+                        if _cc:
+                            clips_data['copy_cost_analysis'] = _cc
                     clips_data['shorts'] = [_all[_k] for _k in _order[:_top_n]]
                     print(f"🏆 Rendering the top {len(clips_data['shorts'])} of "
                           f"{len(_all)} candidates: "
@@ -3100,6 +3369,7 @@ if __name__ == '__main__':
                     # made. Each worker writes only its own clip dict, so the
                     # re-dump after the pool is race-free.
                     success = render_clip(clip_temp_path, clip_final_path, output_format,
+                                          force_strategy=candidate_pick.forced_strategy(),
                                           subtitle_band=source_subtitle_band)
                     if success:
                         print(f"   🎞️ Clip {i+1} framed")
@@ -3123,6 +3393,14 @@ if __name__ == '__main__':
                                 and all(w.startswith('#') for w in _desc[len(_old_title):].split())):
                             clip['video_description_for_youtube_short'] = ''
                         gemini_worker.normalize_youtube_copy(clip)
+                        # SCREEN_COPY=1: the regrounded hook and title skipped the
+                        # brand-safe rewrite and the channel rules, so they get
+                        # both again before the hook is burned.
+                        import content_screen
+                        if content_screen.copy_enabled():
+                            content_screen.clean_all([clip], [0], transcript=transcript)
+                            gemini_worker.normalize_youtube_copy(clip)
+                            content_screen.house_copy(clip)
                     captioned = None
                     split_ranges = _layouts.split_ranges(clip['layout_ranges'])
                     if success and os.environ.get("AUTO_HOOK") == "1":

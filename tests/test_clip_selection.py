@@ -303,6 +303,14 @@ class TestShortlistTarget:
     def test_scales_with_duration_and_is_capped(self):
         assert shortlist_target(60) == 3          # floor
         assert shortlist_target(9 * 60) == 8      # the measured job
+
+    def test_shortlist_max_raises_the_ceiling(self, monkeypatch):
+        assert shortlist_target(160 * 60) == 10
+        monkeypatch.setenv("SHORTLIST_MAX", "20")
+        assert shortlist_target(160 * 60) == 20
+        assert shortlist_target(60) == 3          # the floor is unchanged
+        monkeypatch.setenv("SHORTLIST_MAX", "x")
+        assert shortlist_target(160 * 60) == 10
         assert shortlist_target(60 * 60) == 10    # ceiling
         assert shortlist_target(3 * 60 * 60) == 10
 

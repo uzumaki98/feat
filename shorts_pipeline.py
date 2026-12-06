@@ -104,7 +104,8 @@ def slug_for(url):
 
 # --- stage: run ---------------------------------------------------------------
 
-def child_env(minutes, top, model=None, clip_workers=None, base=None):
+def child_env(minutes, top, model=None, clip_workers=None, base=None,
+              screen="smoking", url=None):
     env = dict(os.environ if base is None else base)
     env.update({
         "AUTO_LAYOUT": "1",
@@ -114,6 +115,46 @@ def child_env(minutes, top, model=None, clip_workers=None, base=None):
         "RENDER_TOP_N": str(int(top)),
         "MAX_SOURCE_MINUTES": f"{float(minutes):g}",
     })
+    # A pool to rank and screen: ~4 windows and ~2-3 candidates per Short
+    # rendered (main.py's defaults stop at 10 windows / 6 clips whatever the
+    # length). An explicit env value wins.
+    env.setdefault("SHORTLIST_MAX", str(max(10, 4 * int(top))))
+    env.setdefault("CLIP_TARGET_MIN", str(max(3, 2 * int(top))))
+    env.setdefault("CLIP_TARGET_MAX", str(max(6, 3 * int(top))))
+    # A Twitch VOD: its viewers' favourite moments join the pool too.
+    env.setdefault("VIEWER_CANDIDATES", str(2 * int(top)))
+    # Channel rules (docs/architecture/shorts-automation.md, "Clip quality"):
+    # 20-35 s clips, never opening mid-sentence or carrying an outro, nothing
+    # under 50/100 rendered, and commentary-light gameplay (fewer than 40
+    # words a minute) picked by watching it, its words kept for captions.
+    env.setdefault("CLIP_MIN_SECONDS", "20")
+    env.setdefault("CLIP_MAX_SECONDS", "35")
+    env.setdefault("CLEAN_BOUNDARIES", "1")
+    env.setdefault("MIN_RENDER_SCORE", "50")
+    env.setdefault("MIN_SPEECH_WORDS_PER_MIN", "40")
+    env.setdefault("VISION_KEEP_TRANSCRIPT", "1")
+    # A stream's best text is often the game's scripted dialogue: windows are
+    # reranked by how much the streamer talks in the webcam, and a candidate
+    # that is mostly cutscene or that the streamer is silent through is
+    # capped under the floor (streamer_signals, clip_rating CUTSCENE_GATE).
+    env.setdefault("STREAMER_REACTION", "1")
+    env.setdefault("CUTSCENE_GATE", "1")
+    # On a livestream recording the clips are picked by watching the
+    # shortlisted stretches (main.get_visual_clips), not by reading them.
+    env.setdefault("STREAM_VISION", "1")
+    # ...and the loudest, busiest stretches of the whole VOD join them, so a
+    # chase or a shootout nobody talked over is watched too (action_scan).
+    env.setdefault("STREAM_ACTION_STRETCHES", "15")
+    if screen == "smoking":
+        env["SCREEN_SMOKING"] = "1"
+        env["SCREEN_GAMEPLAY_ONLY"] = "1"   # the edit stage renders and re-checks it
+        env["SCREEN_COPY"] = "1"            # brand-safe hook, title and descriptions
+    else:
+        env.pop("SCREEN_SMOKING", None)
+        env.pop("SCREEN_GAMEPLAY_ONLY", None)
+        env.pop("SCREEN_COPY", None)
+    if url:
+        env["SOURCE_URL"] = str(url)   # main.py on a local copy: the VOD's signals
     env["CLIP_WORKERS"] = (str(clip_workers) if clip_workers
                            else env.get("CLIP_WORKERS") or default_clip_workers())
     if model:
@@ -132,21 +173,57 @@ def default_clip_workers(which=shutil.which):
     return "1" if which("nvidia-smi") else "3"
 
 
-def main_command(url, out_dir, input_path=None):
+def main_command(url, out_dir, input_path=None, transcript_path=None):
     """main.py on the URL, or on a local file already on disk (``input_path``:
     an upload, or the source a stopped run left behind; the URL is then only
-    recorded)."""
+    recorded). ``transcript_path``: a transcript of that same source
+    (transcribe_media shape, e.g. an earlier run's metadata ``transcript``),
+    so a rerun skips transcription."""
     source = ["-i", input_path] if input_path else ["-u", url]
+    extra = ["--transcript", transcript_path] if transcript_path else []
     return [sys.executable, "-u", os.path.join(HERE, "main.py"), *source,
-            "--keep-original", "-o", out_dir, "--format", "vertical"]
+            "--keep-original", "-o", out_dir, "--format", "vertical", *extra]
+
+
+PICKED_FILE = "candidates_in.json"
+
+
+def prepare_pick(out_dir, from_dir, pick):
+    """``--from DIR --pick SPEC``: DIR's candidates copied into this job as
+    PICKED_FILE (main.py reads them from there, never from DIR) and the env
+    main.py renders them by (candidate_pick). Raises ValueError when the pick
+    does not parse or DIR has no candidates to pick from."""
+    import candidate_pick
+    candidate_pick.parse_pick(pick)
+    metadata, _, _ = load_job(from_dir)
+    candidates = candidate_pick.clean_candidates(metadata)
+    if not candidates:
+        raise ValueError(f"--from {from_dir}: no candidates in its metadata")
+    path = os.path.join(out_dir, PICKED_FILE)
+    _write_json(path, {"from": os.path.basename(os.path.normpath(from_dir)),
+                       "candidates": candidates})
+    return {candidate_pick.CANDIDATES_ENV: os.path.abspath(path),
+            candidate_pick.PICK_ENV: pick}
 
 
 def run_stage(url, out_dir, minutes, top, model=None, clip_workers=None,
               popen=subprocess.Popen, clock=time.monotonic, input_path=None,
-              stream=False):
+              stream=False, screen="smoking", transcript_path=None,
+              from_dir=None, pick=None, frame="auto"):
     """Run main.py, stream and stamp its output, record stages. Returns the
-    StageTracker summary dict written to stages.json."""
+    StageTracker summary dict written to stages.json.
+
+    ``from_dir`` + ``pick`` re-render chosen candidates of that earlier run
+    (prepare_pick). ``frame="whole"`` keeps the whole source frame in every
+    scene (FRAMING=whole), for a source whose own on-screen text a crop cuts."""
     os.makedirs(out_dir, exist_ok=True)
+    extra_env = prepare_pick(out_dir, from_dir, pick) if pick else {}
+    if frame == "whole":
+        # Every scene GENERAL, and GENERAL at the source's full width (its
+        # default 0.42 height ratio still crops ~12% off each side).
+        extra_env["FRAMING"] = "whole"
+        extra_env["GENERAL_CONTENT_HEIGHT_RATIO"] = os.environ.get(
+            "GENERAL_CONTENT_HEIGHT_RATIO", "0.32")
     tracker = sr.StageTracker()
     started = clock()
     state = {"url": url, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -166,8 +243,13 @@ def run_stage(url, out_dir, minutes, top, model=None, clip_workers=None,
         "stream": bool(stream)})
 
     cmd = main_command(url, os.path.abspath(out_dir),
-                       os.path.abspath(input_path) if input_path else None)
-    env = child_env(minutes, top, model, clip_workers)
+                       os.path.abspath(input_path) if input_path else None,
+                       os.path.abspath(transcript_path) if transcript_path else None)
+    env = child_env(minutes, top, model, clip_workers, screen=screen,
+                    url=url if input_path else None)
+    if stream:
+        env["SOURCE_IS_STREAM"] = "1"   # a local copy has no live status to read
+    env.update(extra_env)
     log_path = os.path.join(out_dir, sr.LOG_FILE)
     with open(log_path, "a", encoding="utf-8") as log:
         log.write(f"[{0.0:8.1f}s] === shorts_pipeline run: main.py, "
@@ -238,6 +320,8 @@ def rendered_shorts(out_dir, metadata, video_title):
         item = {"short_index": i, "rank": sr.as_int(short.get("rank"), i + 1),
                 "short": short, "file": name, "edit": None}
         edit = edits.get(str(i)) if isinstance(edits.get(str(i)), dict) else None
+        if edit and edit.get("excluded") and edit.get("source_file") == name:
+            continue    # the edit stage dropped it (see edit_stage); never shipped
         if edit and name and edit.get("source_file") == name:
             edited = sr.safe_basename(edit.get("file"))
             if edited and sr.resolve_in(out_dir, edited):
@@ -281,20 +365,50 @@ def edit_words(out_dir, edit):
 
 STREAM_LIVE_STATUSES = ("is_live", "was_live", "post_live")
 _YOUTUBE_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
+_TWITCH_HOSTS = ("twitch.tv", "www.twitch.tv", "m.twitch.tv")
+STREAM_HOSTS = _YOUTUBE_HOSTS + _TWITCH_HOSTS
 
 
 def is_youtube_stream(out_dir, metadata):
-    """True when the job's source is a YouTube live stream or its recording:
-    a YouTube URL, and either the runner was told so (``--stream``, set by
-    stream_batch) or the download saw a live status. The streamer template
-    is only for these; anything else keeps main.py's framing."""
+    """True when the job's source is a YouTube or Twitch live stream or its
+    recording: a URL on one of those sites, and either the runner was told so
+    (``--stream``, set by stream_batch) or the download saw a live status (a
+    Twitch past broadcast is ``was_live``; a highlight or upload is not). The
+    streamer template is only for these; anything else keeps main.py's
+    framing."""
     run = sr.load_json(os.path.join(out_dir, sr.RUN_FILE))
     run = run if isinstance(run, dict) else {}
     host = (urlparse(str(run.get("url") or "")).hostname or "").lower()
-    if host not in _YOUTUBE_HOSTS:
+    if host not in STREAM_HOSTS:
         return False
     return run.get("stream") is True or \
         metadata.get("source_live_status") in STREAM_LIVE_STATUSES
+
+
+# A clip the action carries and the streamer does not: the streamer
+# template would blow up a still face and squeeze the explosion into a strip,
+# so it is framed gameplay-first (facecam_template.frame_gameplay: the webcam
+# cropped out, a 4:5 game window over a blurred fill). Needs both signals:
+# ``streamer`` (streamer_signals) and ``action_pct`` (action_scan, stream
+# vision clips only); a clip without them keeps the template.
+GAMEPLAY_FIRST_REACTION = 0.4    # streamer reaction under this...
+GAMEPLAY_FIRST_ACTION = 75.0     # ...and action at or above this percentile
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def gameplay_first(short):
+    """True when ``short`` is action-carried with a quiet streamer."""
+    short = short if isinstance(short, dict) else {}
+    sig = short.get("streamer") if isinstance(short.get("streamer"), dict) else {}
+    try:
+        reaction = float(sig.get("reaction"))
+        action = float(short.get("action_pct"))
+    except (TypeError, ValueError):
+        return False
+    return reaction < GAMEPLAY_FIRST_REACTION and action >= GAMEPLAY_FIRST_ACTION
 
 
 class _LazyLatin:
@@ -314,14 +428,27 @@ class _LazyLatin:
 
 
 def edit_stage(out_dir, style="full", editor=None, say=None, template="facecam",
-               framer=None, latin=None, caption_size=None):
+               framer=None, latin=None, caption_size=None, gameplay_framer=None,
+               checker=None, mask_captions=False):
     """The house edit on every rendered short (see the module docstring).
     ``editor`` is shorts_variants.full_edit, ``framer`` facecam_template.frame
     (tests pass fakes). ``template="facecam"``: a clip whose source stretch has
     a streamer webcam is re-framed from the source, camera on top and gameplay
     below, before the edit; any other clip keeps main.py's framing.
     Captions and the hook are written in Latin letters (``latin``: a
-    latin_text.Latinizer; False keeps the transcript's own script)."""
+    latin_text.Latinizer; False keeps the transcript's own script).
+
+    A short the screen kept as gameplay-only (``screen.gameplay_only``: the
+    streamer smoking on the webcam, the talk clean) is re-framed with the
+    webcam cropped out (``gameplay_framer``, facecam_template.frame_gameplay)
+    and the finished edit is screened again (``checker``,
+    content_screen.check_video). Any failure or a second flag drops it: it is
+    recorded ``excluded`` and later stages never see it. The main.py render of
+    it still shows the webcam, so it is never a fallback.
+
+    ``mask_captions`` (the runner sets it with ``--screen smoking``): every
+    caption word content_screen.CRUDE finds is burned as its first letter
+    plus asterisks (``f***``); timings are kept."""
     say = say or _say
     import latin_text
     lazy = _LazyLatin(latin, say)
@@ -345,11 +472,41 @@ def edit_stage(out_dir, style="full", editor=None, say=None, template="facecam",
         if framer is None:
             import facecam_template
             framer = facecam_template.frame
+    def exclude(item, why):
+        record["shorts"][str(item["short_index"])] = {"excluded": why,
+                                                      "source_file": item["file"]}
+        record.setdefault("dropped", []).append(f"short rank {item['rank']}: {why}")
+        _write_json(path, record)
+        say(f"edit: rank {item['rank']} dropped ({why})")
+
     for item in rendered_shorts(out_dir, metadata, title):
         n = item["short_index"] + 1
         if not item["file"]:
             continue
-        clip = base_clip(out_dir, item["file"])
+        screen = item["short"].get("screen")
+        game_only = isinstance(screen, dict) and screen.get("gameplay_only") is True
+        framed = None
+        if game_only:
+            src_name = sr.safe_basename(metadata.get("source_video"))
+            src_path = sr.resolve_in(out_dir, src_name) if src_name else None
+            if gameplay_framer is None:
+                import facecam_template
+                gameplay_framer = facecam_template.frame_gameplay
+            if checker is None:
+                import content_screen
+                checker = content_screen.check_video
+            span = sr.normalise_candidate(item["short"], item["short_index"])
+            try:
+                framed = gameplay_framer(src_path, span["start"], span["end"],
+                                         os.path.join(out_dir, f".edit_work_{n}", "gameplay")) \
+                    if src_path else None
+            except Exception as e:
+                framed = None
+                say(f"edit: rank {item['rank']} gameplay-only failed ({type(e).__name__})")
+            if not framed:
+                exclude(item, "gameplay-only render failed (smoking on the webcam)")
+                continue
+        clip = framed[0] if game_only else base_clip(out_dir, item["file"])
         if not clip:
             record["errors"].append(f"edit: short rank {item['rank']}: no source clip "
                                     f"for {item['file']}; kept as rendered")
@@ -358,7 +515,24 @@ def edit_stage(out_dir, style="full", editor=None, say=None, template="facecam",
         name = f"edited_clip_{n}.mp4"
         work = os.path.join(out_dir, f".edit_work_{n}")
         layout, extra = "main", {}
-        if source:
+        game_first = False
+        if game_only:
+            clip, extra, layout = framed[0], {"zoom_from": framed[1]}, "gameplay"
+        elif source and gameplay_first(item["short"]):
+            if gameplay_framer is None:
+                import facecam_template
+                gameplay_framer = facecam_template.frame_gameplay
+            try:
+                framed = gameplay_framer(source, cand["start"], cand["end"],
+                                         os.path.join(work, "gameplay"))
+            except Exception as e:  # falls back to the template below
+                framed = None
+                say(f"edit: rank {item['rank']} gameplay-first skipped ({type(e).__name__}: "
+                    f"{str(e)[:120]})")
+            if framed:
+                clip, extra = framed[0], {"zoom_from": framed[1]}
+                layout, game_first = "gameplay", True
+        if source and not game_only and not game_first:
             try:
                 framed = framer(source, cand["start"], cand["end"],
                                 os.path.join(work, "template"))
@@ -369,27 +543,62 @@ def edit_stage(out_dir, style="full", editor=None, say=None, template="facecam",
             if framed:
                 clip, extra = framed[0], {"zoom_from": framed[1]}
                 layout = "facecam"
+            elif _is_number(item["short"].get("action_pct")):
+                # A stream-vision clip whose stretch shows no webcam (it opens
+                # on a cutscene): main.py's framing stacked two copies of the
+                # game, so the game alone is framed instead.
+                if gameplay_framer is None:
+                    import facecam_template
+                    gameplay_framer = facecam_template.frame_gameplay
+                try:
+                    framed = gameplay_framer(source, cand["start"], cand["end"],
+                                             os.path.join(work, "gameplay"))
+                except Exception as e:
+                    framed = None
+                    say(f"edit: rank {item['rank']} gameplay fallback skipped "
+                        f"({type(e).__name__}: {str(e)[:120]})")
+                if framed:
+                    clip, extra, layout = framed[0], {"zoom_from": framed[1]}, "gameplay"
         cwords, hook = clip_words(words, cand["start"], cand["end"]), cand["hook"] or ""
         if latin is not False and not (all(latin_text.is_latin(w["word"]) for w in cwords)
                                        and latin_text.is_latin(hook)):
             cwords, hook = lazy.get().caption_words(cwords), lazy.get().text(hook)
+        if mask_captions:
+            import content_screen
+            cwords = [dict(w, word=content_screen.mask(w["word"])) for w in cwords]
+            hook = content_screen.mask(hook)
         try:
             done = editor(clip, cwords, hook, os.path.join(out_dir, name), work, **extra)
         except Exception as e:  # keep main.py's render for this one
+            if game_only:       # its render shows the webcam: never a fallback
+                exclude(item, f"gameplay-only edit failed ({type(e).__name__})")
+                continue
             record["errors"].append(f"edit: short rank {item['rank']}: "
                                     f"{type(e).__name__}: {e}"[:400])
             say(f"edit: rank {item['rank']} failed, kept as rendered ({type(e).__name__})")
             continue
+        if game_only:
+            try:
+                again = checker(os.path.join(out_dir, name))
+            except Exception as e:
+                again = {"seen": None, "error": str(e)[:160]}
+            if again.get("seen") is not False:
+                exclude(item, "smoking still visible after the webcam was cropped out"
+                        if again.get("seen") else "the gameplay-only Short could not be re-checked")
+                shutil.rmtree(work, ignore_errors=True)
+                continue
         entry = {"file": name, "source_file": item["file"], "captions": None,
                  "layout": layout,
                  "words": f"edited_clip_{n}.words.json"}
+        if game_first:
+            entry["gameplay_first"] = True
         if done.get("captions") and os.path.isfile(done["captions"]):
             entry["captions"] = f"edited_clip_{n}.ass"
             shutil.copyfile(done["captions"], os.path.join(out_dir, entry["captions"]))
         _write_json(os.path.join(out_dir, entry["words"]), done.get("words") or [])
         entry.update({k: done.get(k) for k in ("seconds", "source_seconds", "cuts",
                                                "trimmed_seconds", "cold_open_from",
-                                               "punch_ins", "sfx")})
+                                               "punch_ins", "sfx", "trim")})
         record["shorts"][str(item["short_index"])] = entry
         _write_json(path, record)
         shutil.rmtree(work, ignore_errors=True)
@@ -656,10 +865,20 @@ def main(argv=None):
     p.add_argument("--clip-workers", type=int, default=None,
                    help="CLIP_WORKERS for main.py (default: the env value, else 1 "
                         "with a GPU and 3 without)")
+    p.add_argument("--transcript", help="run: a transcript JSON of the same source "
+                   "(transcribe_media shape) to skip transcription on a rerun")
     p.add_argument("--input", help="run on this local video file instead of "
                                    "downloading the URL (the URL is still recorded)")
     p.add_argument("--edit", choices=EDIT_STYLES, default="full",
                    help="edit stage: the house edit (full) or main.py's render as is (none)")
+    p.add_argument("--from", dest="from_dir", metavar="DIR",
+                   help="run: re-render candidates of this earlier job (with --pick)")
+    p.add_argument("--pick", metavar="SPEC",
+                   help="run: candidate numbers of --from to render, in order; "
+                        "N@START-END sets a span in source seconds, e.g. 1,9,3@98-136")
+    p.add_argument("--frame", choices=("auto", "whole"), default="auto",
+                   help="run: 'whole' keeps the whole source frame in every scene "
+                        "(no crop that cuts the source's own on-screen text)")
     p.add_argument("--stream", action="store_true",
                    help="run: the input is (a piece of) a live stream's recording "
                         "(stream_batch sets it); a URL run learns it from YouTube")
@@ -669,6 +888,9 @@ def main(argv=None):
     p.add_argument("--template", choices=("facecam", "none"), default="facecam",
                    help="edit stage: streamer webcam on top, gameplay below, where the "
                         "source has a webcam (facecam), or main.py's framing (none)")
+    p.add_argument("--screen", choices=("smoking", "none"), default="smoking",
+                   help="run: never render a candidate that shows someone smoking or "
+                        "vaping (the next clean one takes its place), or no screen (none)")
     p.add_argument("--caption-size", type=float, default=None,
                    help="edit: caption font size (default shorts_variants.CAPTION_SIZE, "
                         "sized to leave gameplay visible)")
@@ -694,6 +916,16 @@ def main(argv=None):
         p.error("the run stage needs a URL or --input")
     if args.input and not os.path.isfile(args.input):
         p.error(f"--input file not found: {args.input}")
+    if bool(args.pick) != bool(args.from_dir):
+        p.error("--pick and --from go together")
+    if args.pick:
+        import candidate_pick
+        try:
+            candidate_pick.parse_pick(args.pick)
+        except ValueError as e:
+            p.error(f"--pick: {e}")
+        if not os.path.isdir(args.from_dir):
+            p.error(f"--from directory not found: {args.from_dir}")
     if not args.out and not args.url:
         p.error("give --out (or a URL to derive it from)")
 
@@ -707,13 +939,16 @@ def main(argv=None):
             if stage == "run":
                 state = run_stage(args.url, out_dir, args.minutes, args.top,
                                   args.model, args.clip_workers, input_path=args.input,
-                                  stream=args.stream)
+                                  stream=args.stream, screen=args.screen,
+                                  transcript_path=args.transcript,
+                                  from_dir=args.from_dir, pick=args.pick, frame=args.frame)
                 if state.get("exit_code") != 0:
                     failed.append(stage)
             elif stage == "edit":
                 if edit_stage(out_dir, args.edit, template=args.template,
                               latin=None if args.script == "latin" else False,
-                              caption_size=args.caption_size)["errors"]:
+                              caption_size=args.caption_size,
+                              mask_captions=args.screen == "smoking")["errors"]:
                     failed.append(stage)
             elif stage == "verify":
                 data = verify_stage(out_dir, args.max_seconds, args.min_seconds)

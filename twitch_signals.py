@@ -141,6 +141,48 @@ def promote_hot_windows(shortlist: List[dict], scored_order: List[dict],
     return out
 
 
+def uncovered_hot_windows(heat: Dict[str, dict], by_id: Dict[str, dict],
+                          shorts: List[dict], n: int, min_overlap: float = 5.0) -> List[dict]:
+    """The ``n`` windows viewers clipped most (by views) that no proposed
+    clip covers yet: none of their viewer stretches overlaps a clip by
+    ``min_overlap`` seconds. The detail pass works from transcript windows and
+    can pass over a moment viewers loved; these get a call of their own."""
+    def overlap(a0, a1, b0, b1):
+        return max(0.0, min(a1, b1) - max(a0, b0))
+    spans = []
+    for s in shorts or []:
+        try:
+            spans.append((float(s.get("start")), float(s.get("end"))))
+        except (TypeError, ValueError):
+            continue
+    out = []
+    for wid, h in sorted(heat.items(), key=lambda kv: (-kv[1]["views"], -kv[1]["clips"])):
+        if len(out) >= n:
+            break
+        if wid not in by_id:
+            continue
+        if any(overlap(a, b, s0, s1) >= min_overlap for a, b in h["spans"] for s0, s1 in spans):
+            continue
+        out.append(by_id[wid])
+    return out
+
+
+def views_in(start, end, clips: List[dict], min_share: float = 0.5) -> int:
+    """Views of the viewer clips that lie mostly (``min_share`` of their own
+    length) inside [start, end]: how much the stream's viewers wanted this
+    moment. Used to rank candidates (clip_rating.rank_value)."""
+    total = 0
+    for c in clips or []:
+        try:
+            s, e = float(c["start"]), float(c["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        inside = max(0.0, min(e, float(end)) - max(s, float(start)))
+        if e > s and inside >= min_share * (e - s):
+            total += int(c.get("views") or 0)
+    return total
+
+
 def best_stretch(clips: List[dict], total_seconds: float, length_seconds: float,
                  lead_seconds: float = 60.0):
     """The ``length_seconds`` stretch of a VOD holding the most viewer-clip views.

@@ -5,6 +5,7 @@ Standard-library only so both main.py and gemini_worker.py can import it and
 the logic stays unit-testable without the heavy video dependencies.
 """
 import math
+import re
 
 # USD per 1M tokens (input, output incl. thinking), from ai.google.dev pricing.
 MODEL_PRICES = {
@@ -74,12 +75,20 @@ def shortlist_target(video_duration):
     Scales with duration so a long video surfaces more candidates without
     exploding the detail call, floored at 3 so a short one still gets a
     choice. ``score_batches`` exists to make this number reachable.
+    ``SHORTLIST_MAX`` raises the ceiling of 10 (the Shorts runner sets it from
+    ``--top`` so rating and screening have a pool to choose from).
     """
+    import os
+
     try:
         seconds = float(video_duration or 0)
     except (TypeError, ValueError):
         seconds = 0.0
-    return max(3, min(10, int(seconds // 90) + 2))
+    try:
+        cap = max(3, min(40, int(os.environ.get("SHORTLIST_MAX") or 10)))
+    except ValueError:
+        cap = 10
+    return max(3, min(cap, int(seconds // 90) + 2))
 
 
 def score_batches(windows, batch_size):
@@ -163,6 +172,25 @@ def trim_to_best(shorts, max_clips):
     indexed = list(enumerate(shorts))
     best = sorted(indexed, key=score, reverse=True)[:max_clips]
     return [item for _, item in sorted(best, key=lambda pair: pair[0])]
+
+
+def stretches_around(windows, pad, video_duration, gap=5.0):
+    """The ``(start, end)`` stretches a stream's vision pass watches: each
+    window widened by ``pad`` seconds on both sides (an action peak can sit
+    just outside the words that got its window shortlisted), clamped to the
+    video and merged where they touch, in time order."""
+    total = max(0.0, float(video_duration or 0))
+    spans = sorted((max(0.0, float(w["start"]) - pad), min(total, float(w["end"]) + pad))
+                   for w in windows)
+    out = []
+    for s, e in spans:
+        if e - s <= 0:
+            continue
+        if out and s <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(round(s, 3), round(e, 3)) for s, e in out]
 
 
 def vision_segments(video_duration, segment_seconds, max_segments):
@@ -323,6 +351,148 @@ def dedupe_overlapping(shorts, ratio=0.25):
         if not clash:
             kept.append((idx, clip))
     return [c for _, c in sorted(kept, key=lambda p: p[0])]
+
+
+# --------------------------------------------------------------------------- #
+# Clean boundaries (CLEAN_BOUNDARIES=1, the Shorts runner sets it): a clip
+# never opens mid-sentence or on a continuation ("but with how important..."),
+# and never carries the long-form outro ("subscribe", "next video").
+# --------------------------------------------------------------------------- #
+CONTINUATION_OPENERS = frozenset({
+    "but", "and", "so", "because", "cause", "or", "which", "then", "also",
+    "plus", "anyway", "though", "although", "whereas", "nor", "yet",
+})
+SENTENCE_GAP = 0.7        # a pause this long between words starts a new sentence
+OUTRO_PATTERNS = (
+    r"\bsubscribe\b", r"\bhit (?:the|that) like\b", r"\blike and subscribe\b",
+    r"\b(?:let me know|tell me) in the comments\b", r"\bcomment (?:below|down below)\b",
+    r"\b(?:next|last|previous) video\b", r"\bthanks? (?:you )?for watching\b",
+    r"\bsee you (?:guys )?(?:next time|in the next)\b", r"\blink (?:is )?in the description\b",
+    r"\bbell (?:icon|notification)\b",
+)
+_OUTRO_RE = re.compile("|".join(OUTRO_PATTERNS), re.I)
+
+
+def clean_boundaries_enabled():
+    import os
+    return os.environ.get("CLEAN_BOUNDARIES", "").strip() == "1"
+
+
+def _wse(w):
+    """(text, start, end) of a word in either shape: {'w','s','e'} (selection)
+    or {'word','start','end'} (Whisper / the edit)."""
+    text = w.get("w", w.get("word", ""))
+    s = w.get("s", w.get("start", 0))
+    e = w.get("e", w.get("end", s))
+    return str(text or "").strip(), float(s or 0), float(e or 0)
+
+
+def _bare(text):
+    return re.sub(r"[^a-z']", "", text.lower()).strip("'")
+
+
+def is_sentence_start(words, i):
+    """Word ``i`` opens a sentence: the first word, or the previous one ends on
+    . ? ! or a pause of SENTENCE_GAP. A continuation opener never counts."""
+    text, s, _ = _wse(words[i])
+    if _bare(text) in CONTINUATION_OPENERS:
+        return False
+    if i == 0:
+        return True
+    prev_text, _, prev_end = _wse(words[i - 1])
+    return prev_text.rstrip("\"')]").endswith((".", "?", "!")) or s - prev_end >= SENTENCE_GAP
+
+
+def sentence_start(start, words, search=4.0, max_lead=0.35):
+    """Move ``start`` onto the start of a sentence when it lands mid-speech.
+
+    Unchanged when the clip opens in a pause (no word starts within 1 s, or
+    the first word is already a sentence start). Otherwise the nearest
+    sentence start within ``search`` seconds wins, the earlier one on a tie
+    (it keeps the setup); none in reach: unchanged."""
+    if not words:
+        return start
+    parsed = [_wse(w) for w in words]
+    first = next((i for i, (_, s, e) in enumerate(parsed) if e > start + 0.05), None)
+    if first is None or parsed[first][1] > start + 1.0:
+        return start
+    cut_word = parsed[first][1] < start - 0.05
+    if not cut_word and is_sentence_start(words, first):
+        return start
+    best = None
+    for i, (_, s, _e) in enumerate(parsed):
+        if abs(s - start) > search or not is_sentence_start(words, i):
+            continue
+        key = (abs(s - start), 0 if s <= start else 1)
+        if best is None or key < best[0]:
+            best = (key, i)
+    if best is None:
+        return start
+    i = best[1]
+    s = parsed[i][1]
+    gap = s - parsed[i - 1][2] if i > 0 else max_lead * 2
+    return round(max(0.0, s - min(max_lead, max(0.0, gap) / 2)), 3)
+
+
+def outro_start(words, after=0.0):
+    """Start time of the sentence holding the first outro phrase that starts at
+    or after ``after`` (None when there is none). Matched on the running text,
+    so a phrase spread over several words still counts; the start backs up at
+    most 4 words to where that sentence begins ("so make sure to subscribe")."""
+    parsed = [p for p in (_wse(w) for w in words or []) if p[1] >= after]
+    if not parsed:
+        return None
+    text, offsets = "", []
+    for t, _s, _e in parsed:
+        offsets.append(len(text))
+        text += t + " "
+    m = _OUTRO_RE.search(text)
+    if not m:
+        return None
+    idx = max(k for k, off in enumerate(offsets) if off <= m.start())
+    for _ in range(4):
+        if idx == 0:
+            break
+        prev_text, _ps, prev_end = parsed[idx - 1]
+        if (prev_text.rstrip("\"')]").endswith((".", "?", "!"))
+                or parsed[idx][1] - prev_end >= SENTENCE_GAP):
+            break
+        idx -= 1
+    return parsed[idx][1]
+
+
+# A clean boundary may leave a clip shorter than the band (an outro cut off
+# the end); under this it is not worth a Short and the caller drops it.
+MIN_CLEAN_SECONDS = 8.0
+
+
+def clean_bounds(start, end, words, video_duration, min_duration, max_duration):
+    """A clip's (start, end) with clean boundaries: opens on a sentence start
+    and ends before any outro. The sentence move is skipped when it would push
+    the clip outside the duration band; an outro is always cut, even below
+    the band (the caller drops what falls under MIN_CLEAN_SECONDS)."""
+    start, end = float(start), float(end)
+    new_start = sentence_start(start, words)
+    if not (min_duration <= end - new_start <= max_duration):
+        new_start = start
+    inside = [w for w in words or [] if new_start <= _wse(w)[1] < end]
+    outro = outro_start(inside, after=new_start + 1.0)
+    new_end = end if outro is None else max(new_start, outro - 0.1)
+    return (round(new_start, 3), round(min(new_end, float(video_duration)), 3))
+
+
+def fit_band(start, end, min_duration, max_duration, video_duration):
+    """(start, end) inside the duration band, keeping the END (the payoff):
+    a short clip gains setup before its start (then after its end only when
+    the video starts too soon), a long one loses its opening. The vision
+    path's picks come back at whatever length the model chose."""
+    start, end, total = float(start), float(end), float(video_duration)
+    if end - start < min_duration:
+        start = max(0.0, end - min_duration)
+        end = min(total, max(end, start + min_duration))
+    if end - start > max_duration:
+        start = end - max_duration
+    return (round(start, 3), round(end, 3))
 
 
 def snap_clip_to_words(start, end, words, video_duration,

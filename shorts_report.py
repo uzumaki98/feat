@@ -391,7 +391,26 @@ def normalise_candidate(item, position):
         "hashtags": hashtags(item.get("youtube_hashtags")),
         "hook": text(item.get("viral_hook_text"), 300),
         "virality_score": num(item.get("virality_score", item.get("score"))),
+        "skip_reason": skip_reason(item),
     }
+
+
+GATE_REASONS = {"cutscene": "cutscene", "streamer_silent": "streamer silent"}
+
+
+def skip_reason(item):
+    """Why a candidate was kept off the render, as the run recorded it."""
+    screen = item.get("screen") if isinstance(item.get("screen"), dict) else {}
+    if screen.get("flagged") is True and not screen.get("gameplay_only"):
+        return "screened out"
+    if item.get("below_floor") is True:
+        rating = item.get("rating") if isinstance(item.get("rating"), dict) else {}
+        gates = [GATE_REASONS.get(g, str(g)) for g in rating.get("gates") or []
+                 if isinstance(g, str)]
+        if gates:
+            return ", ".join(gates)
+        return "under quality floor" if rating.get("overall") is not None else "not rated"
+    return None
 
 
 def _same_clip(a, b):
@@ -627,7 +646,8 @@ def render_markdown(r):
                _fmt(c["overall"])]
         row += [_fmt(c["scores"].get(k), 1) for k in CRITERIA]
         row.append(cell(c["summary"] or "(unrated)", 140))
-        row.append(cell(c["file"]) if c["rendered"] else "no")
+        row.append(cell(c["file"]) if c["rendered"]
+                   else (f"no ({c['skip_reason']})" if c.get("skip_reason") else "no"))
         out.append("| " + " | ".join(row) + " |")
     if not r["candidates"]:
         out.append("| " + " | ".join("–" for _ in head) + " |")
